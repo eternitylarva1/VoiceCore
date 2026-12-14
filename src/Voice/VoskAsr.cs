@@ -1,0 +1,269 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+using System.Threading;
+
+namespace VoiceCore.Voice;
+
+/// <summary>
+///     Vosk 离线识别：后台线程消费 16k 单声道 PCM，产出最终文本。
+///     走 <see cref="VoskNative"/> 直连 libvosk，字符串按 UTF-8 传。
+/// </summary>
+internal sealed class VoskAsr : IDisposable
+{
+    private const int SampleRate = 16000;
+
+    private readonly BlockingCollection<byte[]> _queue = new(256);
+    private readonly ConcurrentQueue<string> _finals = new();
+    private readonly ConcurrentQueue<string> _partials = new();
+    private readonly object _lock = new();
+    private string _lastPartial = "";
+
+    private IntPtr _model = IntPtr.Zero;
+    private IntPtr _recognizer = IntPtr.Zero;
+    private Thread? _thread;
+    private volatile bool _running;
+    private volatile bool _forceFinal;
+    private long _acceptedSinceFinal;
+    private long _decodeMs;
+    private long _partialSeq;
+    private string? _grammar;
+
+    public bool Ready { get; private set; }
+
+    /// <summary>还没被识别线程取走的数据块数（诊断用）。</summary>
+    public int QueuedChunks => _queue.Count;
+
+    /// <summary>识别器手里是否还压着一句没吐结果的话。</summary>
+    public bool HasUtterance => Interlocked.Read(ref _acceptedSinceFinal) > 0;
+
+    /// <summary>当前这句已经喂进去多少秒音频（还没结句的部分）。</summary>
+    public double PendingSeconds => Interlocked.Read(ref _acceptedSinceFinal) / 2.0 / SampleRate;
+
+    /// <summary>每次「半截结果」变化就 +1，上层拿它当「还在听见字」的心跳。</summary>
+    public long PartialSeq => Interlocked.Read(ref _partialSeq);
+
+    /// <summary>让识别线程把手里这句当场结掉，不等 Vosk 自己判句末。</summary>
+    public void RequestFinal() => _forceFinal = true;
+
+    public void Load(string modelPath, string? grammarJson)
+    {
+        VoskNative.Quiet();
+        _model = VoskNative.OpenModel(modelPath);
+        if (_model == IntPtr.Zero)
+            throw new InvalidOperationException("libvosk 无法打开模型：" + modelPath);
+
+        _recognizer = VoskNative.NewRecognizer(_model, SampleRate, grammarJson);
+        _grammar = grammarJson;
+        if (_recognizer == IntPtr.Zero)
+            throw new InvalidOperationException("libvosk 无法创建识别器");
+
+        _running = true;
+        Ready = true;
+        _thread = new Thread(Loop) { IsBackground = true, Name = "VoiceCoreVosk" };
+        _thread.Start();
+        Log.Info("Vosk 模型已加载");
+    }
+
+    public void SetGrammar(string? grammarJson)
+    {
+        lock (_lock)
+        {
+            if (_model == IntPtr.Zero) return;
+            _grammar = grammarJson;
+            var old = _recognizer;
+            _recognizer = VoskNative.NewRecognizer(_model, SampleRate, grammarJson);
+            if (old != IntPtr.Zero) VoskNative.FreeRecognizer(old);
+            _forceFinal = false;
+            Interlocked.Exchange(ref _acceptedSinceFinal, 0);
+        }
+        Log.Info(string.IsNullOrEmpty(grammarJson) ? "识别器切到自由模式" : "识别词表已更新");
+    }
+
+    /// <summary>把识别器整个换掉（同一份语法重建），中间状态彻底清零。</summary>
+    public void RebuildRecognizer()
+    {
+        var started = Environment.TickCount64;
+        lock (_lock)
+        {
+            if (_model == IntPtr.Zero) return;
+            var old = _recognizer;
+            _recognizer = VoskNative.NewRecognizer(_model, SampleRate, _grammar);
+            if (old != IntPtr.Zero) VoskNative.FreeRecognizer(old);
+            _forceFinal = false;
+            Interlocked.Exchange(ref _acceptedSinceFinal, 0);
+            _finals.Clear();
+            _partials.Clear();
+            _lastPartial = "";
+        }
+        Log.Info($"识别器已重建（状态清零，耗时 {Environment.TickCount64 - started}ms）");
+    }
+
+    public void Enqueue(short[] buffer, int count)
+    {
+        if (!_running || count <= 0) return;
+        var bytes = new byte[count * 2];
+        Buffer.BlockCopy(buffer, 0, bytes, 0, bytes.Length);
+        if (!_queue.TryAdd(bytes))
+        {
+            _queue.TryTake(out _);
+            _queue.TryAdd(bytes);
+        }
+    }
+
+    public bool TryTake(out string text) => _finals.TryDequeue(out text!);
+
+    public bool TryTakePartial(out string text) => _partials.TryDequeue(out text!);
+
+    /// <summary>丢掉还没处理完的音频与残留结果（切场景/刚开一局时用）。</summary>
+    public void ResetPending()
+    {
+        while (_queue.TryTake(out _)) { }
+        while (_finals.TryDequeue(out _)) { }
+        while (_partials.TryDequeue(out _)) { }
+        _lastPartial = "";
+        _forceFinal = false;
+        Interlocked.Exchange(ref _acceptedSinceFinal, 0);
+    }
+
+    /// <summary>
+    ///     读模型词表。Vosk 中文小模型目录里没有 words.txt，词表藏在 graph/Gr.fst 的符号表里，
+    ///     所以词表要单独给：优先 mod 目录下的 words.txt。
+    /// </summary>
+    public static HashSet<string> LoadVocabulary(string modelPath, out bool fromModel)
+    {
+        fromModel = false;
+        var words = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var relative in new[] { "words.txt", "graph/words.txt", "../words.txt" })
+        {
+            var path = Path.GetFullPath(Path.Combine(modelPath, relative));
+            if (!File.Exists(path)) continue;
+            try
+            {
+                foreach (var line in File.ReadLines(path))
+                {
+                    if (line.Length == 0) continue;
+                    var space = line.IndexOf(' ');
+                    var word = space < 0 ? line.Trim() : line[(space + 1)..].Trim();
+                    if (word.Length == 0) continue;
+                    words.Add(word);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("读取词表失败：" + ex.Message);
+            }
+            if (words.Count > 0)
+            {
+                fromModel = true;
+                break;
+            }
+        }
+
+        Log.Info($"模型词表：{words.Count} 个词（来源：{(fromModel ? "words.txt" : "无")}）");
+        return words;
+    }
+
+    /// <summary>用 libvosk 直接查词，确认词表里的词模型真的认识（调试用）。</summary>
+    public int ProbeWord(string word) => VoskNative.FindWord(_model, word);
+
+    private void Loop()
+    {
+        try
+        {
+            foreach (var data in _queue.GetConsumingEnumerable())
+            {
+                if (!_running) break;
+
+                // 上层检测到静音，要求把这句结掉：直接取 final_result 并重置识别状态。
+                if (_forceFinal && Interlocked.Read(ref _acceptedSinceFinal) > 0)
+                {
+                    _forceFinal = false;
+                    string forced;
+                    lock (_lock)
+                    {
+                        if (_recognizer == IntPtr.Zero) continue;
+                        forced = Extract(VoskNative.FinalResult(_recognizer), "text");
+                    }
+                    Interlocked.Exchange(ref _acceptedSinceFinal, 0);
+                    _lastPartial = "";
+                    if (!string.IsNullOrWhiteSpace(forced))
+                    {
+                        Log.Info($"静音收句：{forced}");
+                        _finals.Enqueue(forced);
+                    }
+                }
+
+                string json;
+                bool isFinal;
+                var started = Environment.TickCount64;
+                lock (_lock)
+                {
+                    if (_recognizer == IntPtr.Zero) continue;
+                    isFinal = VoskNative.Accept(_recognizer, data, data.Length);
+                    json = isFinal
+                        ? VoskNative.Result(_recognizer)
+                        : VoskNative.PartialResult(_recognizer);
+                }
+                _decodeMs += Environment.TickCount64 - started;
+
+                if (!isFinal)
+                {
+                    Interlocked.Add(ref _acceptedSinceFinal, data.Length);
+                    var partial = Extract(json, "partial");
+                    if (string.IsNullOrWhiteSpace(partial) || partial == _lastPartial) continue;
+                    _lastPartial = partial;
+                    _partials.Enqueue(partial);
+                    Interlocked.Increment(ref _partialSeq);
+                    continue;
+                }
+
+                Interlocked.Exchange(ref _acceptedSinceFinal, 0);
+                _lastPartial = "";
+                var text = Extract(json, "text");
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    Log.Info($"识别耗时：{_decodeMs}ms（{text}）");
+                    _finals.Enqueue(text);
+                }
+                _decodeMs = 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error("识别线程异常：" + ex);
+        }
+    }
+
+    private static string Extract(string json, string key)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty(key, out var el) ? el.GetString() ?? "" : "";
+        }
+        catch (JsonException)
+        {
+            return "";
+        }
+    }
+
+    public void Dispose()
+    {
+        _running = false;
+        try { _queue.CompleteAdding(); } catch { }
+        try { _thread?.Join(1500); } catch { }
+        _thread = null;
+
+        lock (_lock)
+        {
+            if (_recognizer != IntPtr.Zero) VoskNative.FreeRecognizer(_recognizer);
+            _recognizer = IntPtr.Zero;
+        }
+        if (_model != IntPtr.Zero) VoskNative.CloseModel(_model);
+        _model = IntPtr.Zero;
+    }
+}

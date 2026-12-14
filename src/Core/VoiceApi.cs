@@ -1,0 +1,137 @@
+using System;
+using System.Collections.Generic;
+
+namespace VoiceCore;
+
+/// <summary>一句被听到的话。</summary>
+public readonly struct VoiceUtterance
+{
+    internal VoiceUtterance(string raw, string text, bool isFinal, float peak, float rms, double seconds, double lagMs)
+    {
+        Raw = raw;
+        Text = text;
+        IsFinal = isFinal;
+        Peak = peak;
+        Rms = rms;
+        Seconds = seconds;
+        LagMs = lagMs;
+    }
+
+    /// <summary>识别器原样吐出来的文本（可能带空格）。</summary>
+    public string Raw { get; }
+
+    /// <summary>去掉空白与标点后的文本，匹配用这个。</summary>
+    public string Text { get; }
+
+    /// <summary>true = 这句已经说完（可以放心动手）；false = 说到一半的半截结果。</summary>
+    public bool IsFinal { get; }
+
+    /// <summary>这一句到目前为止的最大峰值（0..1）。音量类玩法就看它。</summary>
+    public float Peak { get; }
+
+    /// <summary>这一句的 RMS（0..1），比峰值平滑，适合做「持续多大声」。</summary>
+    public float Rms { get; }
+
+    /// <summary>这一句累计的音频时长（秒）。</summary>
+    public double Seconds { get; }
+
+    /// <summary>说完到成句的延迟（毫秒）；半截结果为 -1。</summary>
+    public double LagMs { get; }
+
+    public override string ToString() =>
+        $"{(IsFinal ? "成句" : "半截")}「{Text}」峰值 {Peak:0.000} RMS {Rms:0.000} 时长 {Seconds:0.00}s";
+}
+
+/// <summary>大字提示的颜色。</summary>
+public enum ToastColor
+{
+    Gold,
+    Cream,
+    SkyBlue,
+    Red
+}
+
+/// <summary>
+/// 语音前置对外的全部接口。别的 mod 只要 <c>using VoiceCore;</c> 就能用，
+/// 不需要知道里面是 Vosk 还是别的识别器。
+/// </summary>
+public static class VoiceApi
+{
+    public const string Version = "0.1.0";
+
+    internal static VoiceService? Service { get; set; }
+
+    /// <summary>麦克风与识别器是否都就绪（模型加载要两三秒，别在启动那一帧就判断）。</summary>
+    public static bool Ready => Service?.IsReady ?? false;
+
+    /// <summary>总开关。关掉之后不再采集，也不会有任何事件。</summary>
+    public static bool Listening
+    {
+        get => Service?.Listening ?? VoiceCoreConfig.ListenEnabled;
+        set
+        {
+            if (Service != null) Service.Listening = value;
+            else VoiceCoreConfig.ListenEnabled = value;
+        }
+    }
+
+    /// <summary>当前音量峰值（0..1），每帧刷新，可以用来画音量条。</summary>
+    public static float Peak => Service?.Peak ?? 0f;
+
+    /// <summary>一行状态字，给别的 mod 的界面上显示用。</summary>
+    public static string Status => Service?.Status ?? "语音前置未启动";
+
+    /// <summary>
+    /// 每听到一句话就触发一次：先来几条半截结果（IsFinal=false），最后来一条成句（IsFinal=true）。
+    /// 回调在主线程（每帧的 tick 里）执行，可以直接动游戏状态。
+    /// 单个订阅者抛异常不会影响别的订阅者。
+    /// </summary>
+    public static event Action<VoiceUtterance>? Utterance
+    {
+        add => _utterance += value;
+        remove => _utterance -= value;
+    }
+
+    private static Action<VoiceUtterance>? _utterance;
+
+    internal static void RaiseUtterance(in VoiceUtterance utterance)
+    {
+        var handlers = _utterance;
+        if (handlers == null) return;
+
+        foreach (var handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action<VoiceUtterance>)handler)(utterance);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"订阅者处理语音时抛异常（已隔离）：{ex}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 登记「我关心哪些词」：这些词会被塞进识别语法，念出来才认得准。
+    /// 同一个 owner 重复调用是合并（不是覆盖）；换词表就再调一次或先 <see cref="UnregisterWords"/>。
+    /// </summary>
+    public static void RegisterWords(string owner, IEnumerable<string> words) =>
+        GrammarRegistry.Register(owner, words);
+
+    /// <summary>撤掉某个 owner 登记过的全部词。</summary>
+    public static void UnregisterWords(string owner) => GrammarRegistry.Unregister(owner);
+
+    /// <summary>当前所有已登记的识别词。</summary>
+    public static IReadOnlyCollection<string> RegisteredWords => GrammarRegistry.AllWords();
+
+    /// <summary>强制重建一次识别语法（一般不用手动调，登记词表时会自动触发）。</summary>
+    public static void RefreshGrammar() => GrammarRegistry.Touch();
+
+    /// <summary>屏幕上方一行大字。任何语音 mod 都可以借它给玩家反馈。</summary>
+    public static void Toast(string text, float seconds = 2f, ToastColor color = ToastColor.Gold) =>
+        Ui.Toast.Show(text, seconds, color);
+
+    /// <summary>丢掉管道里还没处理的旧音频（换场景、刚开一局时用）。</summary>
+    public static void Flush(string? why = null) => Service?.Flush(why);
+}

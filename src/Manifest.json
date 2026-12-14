@@ -1,0 +1,13 @@
+{
+    "id":  "VoiceCore",
+    "name":  "语音前置",
+    "author":  "eternitylarva1",
+    "description":  "给所有语音 mod 用的统一前置：自带离线语音识别（Vosk 中文小模型）、麦克风采集、自动断句与音量统计，对下游开放注册识别词、订阅成句事件、读取音量峰值、屏幕大字提示等接口。它自己不改玩法，也不占屏幕；装上它之后，依赖它的语音 mod 才需要各自声明依赖。全程离线，不联网。接口说明见 mod 目录里的 README-接口.md。",
+    "version":  "0.1.0",
+    "has_dll":  true,
+    "has_pck":  false,
+    "affects_gameplay":  false,
+    "dependencies":  [
+
+                     ]
+}
