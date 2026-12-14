@@ -10,8 +10,16 @@ internal sealed class MicCapture : IDisposable
     private const string BusName = "VoiceCoreCapture";
     private const string SinkBusName = "VoiceCoreCaptureSink";
 
+    /// <summary>
+    /// 别的语音 mod 已经在采的总线名。Godot 的麦克风输入是**全局消费型**的：
+    /// 两个 AudioStreamMicrophone 播放器同时跑，会互相抢帧（后一个基本拿到静音），
+    /// 结果就是两个 mod 一起变成聋子。所以默认先看看有没有现成的采集总线可以蹭。
+    /// </summary>
+    private const string SharedBusCandidate = "VoiceWishCapture";
+
     private readonly Node _owner;
     private AudioStreamPlayer? _player;
+    private bool _tapped;
 
     /// <summary>当前活着的那一份。</summary>
     private static MicCapture? _current;
@@ -55,6 +63,25 @@ internal sealed class MicCapture : IDisposable
     public bool TryStart(out string? error)
     {
         error = null;
+
+        // ① 优先蹭现成的采集总线：别的语音 mod 已经在采的时候，自己再开一支麦克风会两边都听不清。
+        var mode = (VoiceCoreConfig.CaptureBus ?? "").Trim();
+        if (!mode.Equals("own", StringComparison.OrdinalIgnoreCase))
+        {
+            var tapName = mode.Length > 0 ? mode : SharedBusCandidate;
+            var tapIndex = AudioServer.GetBusIndex(tapName);
+            if (tapIndex >= 0)
+            {
+                if (TryTap(tapIndex, tapName, out var tapError)) return true;
+                Log.Warn($"蹭用采集总线「{tapName}」失败（{tapError}），改自己开麦克风");
+            }
+            else if (mode.Length > 0)
+            {
+                Log.Warn($"配置里的采集总线「{tapName}」不存在，改自己开麦克风");
+            }
+        }
+
+        // ② 自己开：独立总线 + 独立麦克风播放器。
         ApplySavedDevice();
         BusIndex = EnsureBus();
         Capture = GetOrCreateCapture(BusIndex);
@@ -77,6 +104,40 @@ internal sealed class MicCapture : IDisposable
         var devices = Devices();
         Log.Info($"麦克风已启动，输入设备：{CurrentDevice}，混音率：{AudioServer.GetMixRate()}" +
                  $"（可选 {devices.Length} 个）");
+        return true;
+    }
+
+    /// <summary>
+    /// 在别人的采集总线上挂一个**自己的** AudioEffectCapture。
+    /// 必须新建：复用对方那一个的话，两边读的是同一个环形缓冲，等于把音频两半分掉。
+    /// </summary>
+    private bool TryTap(int busIndex, string name, out string? error)
+    {
+        error = null;
+
+        AudioEffectCapture? capture;
+        try
+        {
+            capture = new AudioEffectCapture();
+            AudioServer.AddBusEffect(busIndex, capture);
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+
+        if (capture == null)
+        {
+            error = "加不上 AudioEffectCapture";
+            return false;
+        }
+
+        capture.BufferLength = 1.0f;
+        BusIndex = busIndex;
+        Capture = capture;
+        _tapped = true;
+        Log.Info($"蹭用现成采集总线「{name}」：不再自己开麦克风（两个 AudioStreamMicrophone 会互相抢帧）");
         return true;
     }
 
@@ -253,7 +314,8 @@ internal sealed class MicCapture : IDisposable
 
     public void Stop()
     {
-        if (GodotObject.IsInstanceValid(_player)) _player!.Stop();
+        // 蹭别人的总线时我们没有自己的播放器，别去动它。
+        if (!_tapped && GodotObject.IsInstanceValid(_player)) _player!.Stop();
         Resampler.Clear();
         Capture?.ClearBuffer();
     }

@@ -125,6 +125,7 @@ VoiceApi.Flush("换场景"); // 丢掉管道里还没处理的旧音频
 | `showStatus` | false | 左下角状态字；`Ctrl+Alt+0` 可临时开关 |
 | `monitorMic` | false | 回放麦克风（排查设备用） |
 | `inputDevice` | 空 | 指定输入设备名；空 = 跟随系统 |
+| `captureBus` | 空 | 采集总线：空 = 自动（有别的语音 mod 的采集总线就蹭它的，否则自己开）；`own` = 强制自己开；其它值 = 强制蹭这条总线 |
 | `modelDir` | 空 | 模型目录；空 = `models\vosk-model-small-cn-0.22` |
 | `silenceFinalMs` | 650 | 安静多久算一句说完 |
 | `maxUtteranceSeconds` | 8.0 | 一句话最长挂多久，超了强制结句 |
@@ -155,5 +156,8 @@ VoiceApi.Flush("换场景"); // 丢掉管道里还没处理的旧音频
 1. **只走 Godot 采集后端**（`AudioStreamMicrophone` + `AudioEffectCapture`）。VoiceWish 里那套 WASAPI 直采还没搬过来；采集率异常时会用实测帧率自动校正重采样比。
 2. **识别是单线程串行的**：一句话没结掉之前，后面的音频排队。所以「一句话最长 8 秒强制结句」这条闸必须有。
 3. **多人局**：语音本身是本地行为，前置不做任何同步；下游要不要在多人里生效自己判断（KakaRitual 默认关）。
-4. **和 VoiceWish 同时装**：两个 mod 各自开一条采集总线和一份 Vosk 模型（内存多约 100MB）。互不干扰，但没必要的话别同时开两个都在听的语音 mod。
+4. **和 VoiceWish 同时装**：默认会**蹭 VoiceWish 的采集总线**（`VoiceWishCapture`），不再自己开麦克风 ——
+   Godot 的麦克风输入是全局消费型的，两个 `AudioStreamMicrophone` 同时跑会互相抢帧，后一个基本拿到静音。
+   日志里能看到 `蹭用现成采集总线「VoiceWishCapture」`。想强制各开各的：`captureBus=own`，
+   同时把另一边的监听关掉，否则两边都会听不清。内存上会多一份 Vosk 模型（约 100MB）。
 5. 中文小模型对**同音字**不敏感，但对**语速快、连读**敏感：喊词的时候稍微拖长一点、词与词之间留个空隙，识别率明显更高。

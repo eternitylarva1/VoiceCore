@@ -46,6 +46,12 @@ internal static class VoiceCoreConfig
     /// <summary>指定输入设备名；空 = 跟随系统。</summary>
     public static string InputDevice { get; set; } = "";
 
+    /// <summary>
+    /// 采集总线：空 = 自动（有别的语音 mod 的采集总线就蹭它的，否则自己开）；
+    /// "own" = 强制自己开麦克风；其它值 = 强制蹭这条总线。
+    /// </summary>
+    public static string CaptureBus { get; set; } = "";
+
     /// <summary>模型目录；空 = mod 目录下的 models\vosk-model-small-cn-0.22。</summary>
     public static string ModelDir { get; set; } = "";
 
@@ -83,12 +89,13 @@ internal static class VoiceCoreConfig
             ShowStatus = Bool("showStatus", false);
             MonitorMic = Bool("monitorMic", false);
             InputDevice = Text("inputDevice", "");
+            CaptureBus = Text("captureBus", "");
             ModelDir = Text("modelDir", "");
             SilenceFinalMs = Int("silenceFinalMs", 650, 200, 3000);
             MaxUtteranceSeconds = Num("maxUtteranceSeconds", 8.0, 2.0, 30.0);
 
             Log.Info($"配置：监听={(ListenEnabled ? "开" : "关")} 对局外={(ListenOutsideRun ? "采集" : "不采集")} " +
-                     $"设备={(InputDevice.Length == 0 ? "系统默认" : InputDevice)} 断句={SilenceFinalMs}ms");
+                     $"设备={(InputDevice.Length == 0 ? "系统默认" : InputDevice)} 总线={(CaptureBus.Length == 0 ? "自动" : CaptureBus)} 断句={SilenceFinalMs}ms");
         }
         catch (Exception ex)
         {
@@ -108,6 +115,7 @@ internal static class VoiceCoreConfig
             sb.AppendLine("showStatus=" + (ShowStatus ? "true" : "false"));
             sb.AppendLine("monitorMic=" + (MonitorMic ? "true" : "false"));
             sb.AppendLine("inputDevice=" + InputDevice);
+            sb.AppendLine("captureBus=" + CaptureBus);
             sb.AppendLine("modelDir=" + ModelDir);
             sb.AppendLine("silenceFinalMs=" + SilenceFinalMs.ToString(CultureInfo.InvariantCulture));
             sb.AppendLine("maxUtteranceSeconds=" + MaxUtteranceSeconds.ToString("0.0", CultureInfo.InvariantCulture));
@@ -126,6 +134,7 @@ internal static class VoiceCoreConfig
         ShowStatus = false;
         MonitorMic = false;
         InputDevice = "";
+        CaptureBus = "";
         ModelDir = "";
         SilenceFinalMs = 650;
         MaxUtteranceSeconds = 8.0;
