@@ -36,6 +36,9 @@ public partial class VoiceService : Node
     private double _lastLoudMs;
     private double _lastSpeechMs;
     private long _lastPartialSeq;
+
+    /// <summary>最近一次成句的延迟（毫秒）：从「说完」到「拿到结果」。半截结果不更新它。</summary>
+    private double _lastLagMs = -1;
     private double _lastDiagMs;
     private int _finalsSinceRebuild;
     private int _grammarVersion = -1;
@@ -62,8 +65,13 @@ public partial class VoiceService : Node
     /// <summary>总开关：关掉之后不采集、不识别、不派发。</summary>
     public bool Listening { get; set; } = true;
 
+    /// <summary>麦克风测试窗开着时置 true：即使不在对局也继续采集、识别（调试用，不写配置）。</summary>
+    public bool ProbeActive { get; set; }
+
     /// <summary>当前音量峰值（0..1）。</summary>
     public float Peak => _peak;
+
+    public double LastLagMs => _lastLagMs;
 
     /// <summary>麦克风与识别器都就绪。</summary>
     public bool IsReady => !_modelLoading && _asr?.Ready == true && _fatal == null;
@@ -201,7 +209,7 @@ public partial class VoiceService : Node
         if (_fatal != null) return;
         if (_modelLoading) return;
 
-        var gate = Listening && (VoiceCoreConfig.ListenOutsideRun || RunGate.Active);
+        var gate = (Listening && (VoiceCoreConfig.ListenOutsideRun || RunGate.Active)) || ProbeActive;
         if (!gate)
         {
             if (_gated)
@@ -348,6 +356,8 @@ public partial class VoiceService : Node
     /// <summary>每秒量一次实际采集率，比例对不上就地校正（否则送进 Vosk 的是变速音频）。</summary>
     private void MaybeCalibrateRate(MicCapture mic)
     {
+        if (!VoiceCoreConfig.MicRateAuto) return;
+
         var now = Time.GetTicksMsec();
         if (_rateStartedAt < 0)
         {
@@ -436,6 +446,7 @@ public partial class VoiceService : Node
             Log.Info($"听到：{text}" + (lag >= 0 ? $"（说完到成句约 {lag:0}ms）" : ""));
 
             // 先派发再清管道：成句要带着这一句的音量统计出去。
+            if (lag >= 0) _lastLagMs = lag;
             VoiceApi.RaiseUtterance(MakeUtterance(text, true, lag));
         }
 

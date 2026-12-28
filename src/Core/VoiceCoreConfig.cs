@@ -43,6 +43,9 @@ internal static class VoiceCoreConfig
     /// <summary>回放麦克风（听自己说话）。排查设备时用，默认关。</summary>
     public static bool MonitorMic { get; set; }
 
+    /// <summary>实测采集率自动校正（默认开；关掉=旧算法，直接照引擎混音率算）。</summary>
+    public static bool MicRateAuto { get; set; } = true;
+
     /// <summary>指定输入设备名；空 = 跟随系统。</summary>
     public static string InputDevice { get; set; } = "";
 
@@ -88,6 +91,7 @@ internal static class VoiceCoreConfig
             ListenOutsideRun = Bool("listenOutsideRun", false);
             ShowStatus = Bool("showStatus", false);
             MonitorMic = Bool("monitorMic", false);
+            MicRateAuto = Bool("micRateAuto", true);
             InputDevice = Text("inputDevice", "");
             CaptureBus = Text("captureBus", "");
             ModelDir = Text("modelDir", "");
@@ -114,6 +118,7 @@ internal static class VoiceCoreConfig
             sb.AppendLine("listenOutsideRun=" + (ListenOutsideRun ? "true" : "false"));
             sb.AppendLine("showStatus=" + (ShowStatus ? "true" : "false"));
             sb.AppendLine("monitorMic=" + (MonitorMic ? "true" : "false"));
+            sb.AppendLine("micRateAuto=" + (MicRateAuto ? "true" : "false"));
             sb.AppendLine("inputDevice=" + InputDevice);
             sb.AppendLine("captureBus=" + CaptureBus);
             sb.AppendLine("modelDir=" + ModelDir);
@@ -133,6 +138,7 @@ internal static class VoiceCoreConfig
         ListenOutsideRun = false;
         ShowStatus = false;
         MonitorMic = false;
+        MicRateAuto = true;
         InputDevice = "";
         CaptureBus = "";
         ModelDir = "";

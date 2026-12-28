@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using VoiceCore.Voice;
 
 namespace VoiceCore;
 
@@ -78,6 +79,9 @@ public static class VoiceApi
     /// <summary>当前音量峰值（0..1），每帧刷新，可以用来画音量条。</summary>
     public static float Peak => Service?.Peak ?? 0f;
 
+    /// <summary>最近一次成句的延迟（毫秒）：从「说完」到「拿到结果」；还没成句过就是 -1。用来量延迟。</summary>
+    public static double LastLagMs => Service?.LastLagMs ?? -1;
+
     /// <summary>一行状态字，给别的 mod 的界面上显示用。</summary>
     public static string Status => Service?.Status ?? "语音前置未启动";
 
@@ -131,6 +135,77 @@ public static class VoiceApi
     /// <summary>屏幕上方一行大字。任何语音 mod 都可以借它给玩家反馈。</summary>
     public static void Toast(string text, float seconds = 2f, ToastColor color = ToastColor.Gold) =>
         Ui.Toast.Show(text, seconds, color);
+
+    /// <summary>
+    /// 回放麦克风（听自己说话）：用来量「说出口到有反应」到底有多久，也用来调麦克风增益。
+    /// 即时生效，不需要重启游戏。默认关；开着配扬声器容易啸叫，建议戴耳机。
+    /// </summary>
+    public static bool MonitorMic
+    {
+        get => VoiceCoreConfig.MonitorMic;
+        set
+        {
+            if (VoiceCoreConfig.MonitorMic == value) return;
+            VoiceCoreConfig.MonitorMic = value;
+            MicCapture.ApplyMonitorSetting();
+            VoiceCoreConfig.Save();
+        }
+    }
+
+    /// <summary>实测采集率自动校正（默认开）。关掉=旧算法，直接照引擎混音率算。</summary>
+    public static bool MicRateAuto
+    {
+        get => VoiceCoreConfig.MicRateAuto;
+        set
+        {
+            if (VoiceCoreConfig.MicRateAuto == value) return;
+            VoiceCoreConfig.MicRateAuto = value;
+            VoiceCoreConfig.Save();
+        }
+    }
+
+    /// <summary>
+    /// 调试用：麦克风测试窗开着时为 true，即使不在对局里也让前置继续采集、继续识别。
+    /// 不写进配置，窗关了就自动恢复。
+    /// </summary>
+    public static bool ProbeActive
+    {
+        get => Service?.ProbeActive ?? false;
+        set
+        {
+            if (Service != null) Service.ProbeActive = value;
+        }
+    }
+
+    /// <summary>
+    /// 安静多久算一句说完（毫秒，150~3000）。这是「说完→出结果」里最大的一块：
+    /// 默认 650ms；调到 350~450 明显更快，但数字少了会更容易被切成两截。
+    /// 即时生效（识别线程每帧读它），不需要重启游戏。
+    /// </summary>
+    public static int SilenceFinalMs
+    {
+        get => VoiceCoreConfig.SilenceFinalMs;
+        set
+        {
+            var v = Math.Clamp(value, 150, 3000);
+            if (VoiceCoreConfig.SilenceFinalMs == v) return;
+            VoiceCoreConfig.SilenceFinalMs = v;
+            VoiceCoreConfig.Save();
+        }
+    }
+
+    /// <summary>一句话最长挂多久（秒，2~30），超了强制结句。即时生效。</summary>
+    public static double MaxUtteranceSeconds
+    {
+        get => VoiceCoreConfig.MaxUtteranceSeconds;
+        set
+        {
+            var v = Math.Clamp(value, 2.0, 30.0);
+            if (Math.Abs(VoiceCoreConfig.MaxUtteranceSeconds - v) < 0.001) return;
+            VoiceCoreConfig.MaxUtteranceSeconds = v;
+            VoiceCoreConfig.Save();
+        }
+    }
 
     /// <summary>丢掉管道里还没处理的旧音频（换场景、刚开一局时用）。</summary>
     public static void Flush(string? why = null) => Service?.Flush(why);
