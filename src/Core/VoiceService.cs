@@ -6,6 +6,8 @@ using Godot;
 using VoiceCore.Ui;
 using VoiceCore.Voice;
 
+#pragma warning disable CA1416 // WASAPI 是 Windows 专有路径，其它平台不会走到
+
 namespace VoiceCore;
 
 /// <summary>
@@ -26,6 +28,10 @@ public partial class VoiceService : Node
     private float[] _monoBuffer = Array.Empty<float>();
 
     private MicCapture? _mic;
+    private WasapiCapture? _wasapi;
+    private LinearPcm16Resampler? _wasapiResampler;
+    private float[] _wasapiMono = Array.Empty<float>();
+    private bool _usingWasapi;
     private volatile VoskAsr? _asr;
     private HashSet<string>? _vocab;
     private volatile bool _modelLoading;
@@ -39,6 +45,9 @@ public partial class VoiceService : Node
 
     /// <summary>最近一次成句的延迟（毫秒）：从「说完」到「拿到结果」。半截结果不更新它。</summary>
     private double _lastLagMs = -1;
+
+    /// <summary>这次 RequestFinal 用的「说完」时刻；Final 被消费前 _lastLoudMs 已经被清空，不能靠它算延迟。</summary>
+    private double _finalLagStartMs = -1;
     private double _lastDiagMs;
     private int _finalsSinceRebuild;
     private int _grammarVersion = -1;
@@ -72,6 +81,9 @@ public partial class VoiceService : Node
     public float Peak => _peak;
 
     public double LastLagMs => _lastLagMs;
+
+    /// <summary>当前实际使用的采集后端（godot / wasapi）。</summary>
+    public string Backend => _usingWasapi ? "wasapi" : "godot";
 
     /// <summary>麦克风与识别器都就绪。</summary>
     public bool IsReady => !_modelLoading && _asr?.Ready == true && _fatal == null;
@@ -109,29 +121,45 @@ public partial class VoiceService : Node
 
             Pinyin.Preload();
 
-            if (!MicCapture.InputEnabled)
+            // 采集后端：WASAPI 是额外选项；打不开就回落引擎采集。
+            if (VoiceCoreConfig.CaptureBackend == "wasapi")
             {
-                if (OverrideCfg.TryEnableInput(out var message))
+                if (TryStartWasapi(out var wasapiError))
                 {
-                    Status = "需要重启游戏";
-                    Log.Warn($"引擎没开音频输入，已替玩家写 override.cfg：{message}（重启游戏后生效）");
-                    Toast.Show("语音前置：已在 override.cfg 打开麦克风，重启游戏后生效", 6f, ToastColor.Cream);
+                    Log.Info($"采集后端：wasapi（{wasapiError}）");
                 }
                 else
                 {
-                    Status = "麦克风被引擎关闭";
-                    Log.Error($"麦克风输入没开，且写不进 override.cfg：{message}");
+                    Log.Warn($"WASAPI 打不开：{wasapiError}；回落到 Godot 采集");
                 }
-                return;
             }
 
-            _mic = new MicCapture(this);
-            if (!_mic.TryStart(out var error))
+            if (!_usingWasapi)
             {
-                _fatal = error ?? "麦克风启动失败";
-                Status = "麦克风启动失败";
-                Log.Error(_fatal);
-                return;
+                if (!MicCapture.InputEnabled)
+                {
+                    if (OverrideCfg.TryEnableInput(out var message))
+                    {
+                        Status = "需要重启游戏";
+                        Log.Warn($"引擎没开音频输入，已替玩家写 override.cfg：{message}（重启游戏后生效）");
+                        Toast.Show("语音前置：已在 override.cfg 打开麦克风，重启游戏后生效", 6f, ToastColor.Cream);
+                    }
+                    else
+                    {
+                        Status = "麦克风被引擎关闭";
+                        Log.Error($"麦克风输入没开，且写不进 override.cfg：{message}");
+                    }
+                    return;
+                }
+
+                _mic = new MicCapture(this);
+                if (!_mic.TryStart(out var error))
+                {
+                    _fatal = error ?? "麦克风启动失败";
+                    Status = "麦克风启动失败";
+                    Log.Error(_fatal);
+                    return;
+                }
             }
 
             StartModelLoad();
@@ -142,6 +170,67 @@ public partial class VoiceService : Node
             _fatal = ex.ToString();
             Status = "初始化失败";
             Log.Error("初始化失败：" + ex);
+        }
+    }
+
+    private bool TryStartWasapi(out string detail)
+    {
+        detail = "";
+        try
+        {
+            var capture = new WasapiCapture();
+            var result = capture.Start();
+            if (!result.Ok)
+            {
+                detail = result.Describe();
+                capture.Dispose();
+                return false;
+            }
+
+            _wasapi = capture;
+            _wasapiResampler = new LinearPcm16Resampler(Math.Max(4000, result.SampleRate), 16000);
+            _usingWasapi = true;
+            detail = result.Describe();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            detail = ex.Message;
+            return false;
+        }
+    }
+
+    private void FallbackToEngine(string why)
+    {
+        Log.Warn($"WASAPI 采集中断：{why}；回落到 Godot 采集（需要重启游戏才能回到 WASAPI）");
+        try { _wasapi?.Dispose(); } catch { }
+        _wasapi = null;
+        _wasapiResampler = null;
+        _usingWasapi = false;
+        try
+        {
+            if (!MicCapture.InputEnabled)
+            {
+                _fatal = "WASAPI 中断，且引擎音频输入未开；请重启游戏或重新选择采集后端";
+                Status = "麦克风不可用";
+                return;
+            }
+            _mic = new MicCapture(this);
+            if (!_mic.TryStart(out var error))
+            {
+                _fatal = error ?? "回落引擎采集失败";
+                Status = "麦克风不可用";
+                Log.Error(_fatal);
+                return;
+            }
+            Flush("WASAPI 回落");
+            Log.Info($"已回落到 Godot 采集（设备 {MicCapture.CurrentDevice}）");
+        }
+        catch (Exception ex)
+        {
+            _fatal = "回落引擎采集异常：" + ex.Message;
+            Status = "麦克风不可用";
+            Log.Error(_fatal);
         }
     }
 
@@ -223,7 +312,8 @@ public partial class VoiceService : Node
 
         if (GrammarRegistry.Version != _grammarVersion) ApplyGrammar();
 
-        TickCapture();
+        if (_usingWasapi) TickCaptureWasapi();
+        else TickCapture();
         TickRecognition();
     }
 
@@ -254,6 +344,69 @@ public partial class VoiceService : Node
 
         asr.SetGrammar(grammar);
         Log.Info($"识别语法已更新：{words.Count} 个词");
+    }
+
+    /// <summary>
+    /// WASAPI 后端的每帧采集：取走已下混的单声道 → 音量/静音判定 → 重采样到 16k → 喂识别队列。
+    /// WASAPI 报的率就是设备原生率，不做帧重复判定与采集率校正。
+    /// </summary>
+    private void TickCaptureWasapi()
+    {
+        var capture = _wasapi;
+        var resampler = _wasapiResampler;
+        if (capture == null || resampler == null) return;
+
+        if (capture.Failed)
+        {
+            FallbackToEngine(capture.LastError);
+            return;
+        }
+
+        if (_wasapiMono.Length < 8192) _wasapiMono = new float[8192];
+        var count = capture.Read(_wasapiMono);
+        if (count <= 0)
+        {
+            WarnIfNoAudio();
+            return;
+        }
+
+        if (!_audioSeen)
+        {
+            _audioSeen = true;
+            Log.Info($"已收到麦克风音频帧（WASAPI 首帧 {count}）");
+        }
+
+        var peak = 0f;
+        for (var i = 0; i < count; i++)
+        {
+            var abs = MathF.Abs(_wasapiMono[i]);
+            if (abs > peak) peak = abs;
+        }
+
+        _peak = MathF.Max(peak, _peak * PeakDecay);
+        if (peak > _uttPeak) _uttPeak = peak;
+
+        if (peak < _noiseFloor * 1.7f) _noiseFloor = _noiseFloor * 0.995f + peak * 0.005f;
+        var loudAt = MathF.Max(0.004f, _noiseFloor * 1.6f);
+        if (peak > loudAt)
+        {
+            var heardAt = Time.GetTicksMsec();
+            _lastLoudMs = heardAt;
+            _lastSpeechMs = heardAt;
+        }
+
+        var span = new ReadOnlySpan<float>(_wasapiMono, 0, count);
+        resampler.AddSamples(span);
+        while (true)
+        {
+            var n = resampler.ReadSamples(_pcmBuffer);
+            if (n <= 0) break;
+            _asr?.Enqueue(_pcmBuffer, n);
+            AccumulateUtterance(_pcmBuffer, n);
+        }
+
+        MaybeFinalizeOnSilence();
+        DiagnoseAudio(capture.Available);
     }
 
     private void TickCapture()
@@ -402,6 +555,7 @@ public partial class VoiceService : Node
         // 第二道闸：这一句挂太久就强行结掉，否则识别状态越拖越长、越玩越迟钝。
         if (asr.PendingSeconds >= VoiceCoreConfig.MaxUtteranceSeconds)
         {
+            _finalLagStartMs = Math.Max(_lastLoudMs, _lastSpeechMs);
             asr.RequestFinal();
             _lastLoudMs = 0;
             _lastSpeechMs = 0;
@@ -418,6 +572,7 @@ public partial class VoiceService : Node
         if (!asr.HasUtterance) return;
         if (asr.PendingSeconds < 0.25) return;
 
+        _finalLagStartMs = lastActivity;
         asr.RequestFinal();
         _lastLoudMs = 0;
         _lastSpeechMs = 0;
@@ -442,7 +597,8 @@ public partial class VoiceService : Node
             if (string.IsNullOrWhiteSpace(text)) continue;
             finals++;
 
-            var lag = _lastLoudMs > 0 ? Time.GetTicksMsec() - _lastLoudMs : -1;
+            var lagStart = _finalLagStartMs > 0 ? _finalLagStartMs : _lastLoudMs;
+            var lag = lagStart > 0 ? Time.GetTicksMsec() - lagStart : -1;
             Log.Info($"听到：{text}" + (lag >= 0 ? $"（说完到成句约 {lag:0}ms）" : ""));
 
             // 先派发再清管道：成句要带着这一句的音量统计出去。
@@ -452,6 +608,7 @@ public partial class VoiceService : Node
 
         if (finals == 0) return;
 
+        _finalLagStartMs = -1;
         Flush(null);
 
         _finalsSinceRebuild += finals;
@@ -484,12 +641,15 @@ public partial class VoiceService : Node
     {
         _mic?.Capture?.ClearBuffer();
         _mic?.Resampler.Clear();
+        _wasapi?.Clear();
+        _wasapiResampler?.Clear();
         _asr?.ResetPending();
 
         _peak = 0f;
         _lastLoudMs = 0;
         _lastSpeechMs = 0;
         _lastPartialSeq = _asr?.PartialSeq ?? 0;
+        _finalLagStartMs = -1;
 
         _uttPeak = 0f;
         _uttSq = 0;
@@ -571,6 +731,6 @@ public partial class VoiceService : Node
             : _asr?.Ready == true ? "在听"
             : "未就绪";
 
-        _hud.SetText($"语音前置 {VoiceApi.Version} · {state} · 峰值 {_peak:0.00} · 词 {_wordCount}");
+        _hud.SetText($"语音前置 {VoiceApi.Version} · {state} · 峰值 {_peak:0.00} · 词 {_wordCount} · {Backend}");
     }
 }

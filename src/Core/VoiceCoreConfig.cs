@@ -46,6 +46,9 @@ internal static class VoiceCoreConfig
     /// <summary>实测采集率自动校正（默认开；关掉=旧算法，直接照引擎混音率算）。</summary>
     public static bool MicRateAuto { get; set; } = true;
 
+    /// <summary>采集后端：godot（默认，AudioStreamMicrophone）或 wasapi（Windows 共享模式直接采设备）。</summary>
+    public static string CaptureBackend { get; set; } = "godot";
+
     /// <summary>指定输入设备名；空 = 跟随系统。</summary>
     public static string InputDevice { get; set; } = "";
 
@@ -92,6 +95,8 @@ internal static class VoiceCoreConfig
             ShowStatus = Bool("showStatus", false);
             MonitorMic = Bool("monitorMic", false);
             MicRateAuto = Bool("micRateAuto", true);
+            CaptureBackend = Text("captureBackend", "godot").Trim().ToLowerInvariant();
+            if (CaptureBackend != "wasapi" && CaptureBackend != "godot") CaptureBackend = "godot";
             InputDevice = Text("inputDevice", "");
             CaptureBus = Text("captureBus", "");
             ModelDir = Text("modelDir", "");
@@ -99,7 +104,7 @@ internal static class VoiceCoreConfig
             MaxUtteranceSeconds = Num("maxUtteranceSeconds", 8.0, 2.0, 30.0);
 
             Log.Info($"配置：监听={(ListenEnabled ? "开" : "关")} 对局外={(ListenOutsideRun ? "采集" : "不采集")} " +
-                     $"设备={(InputDevice.Length == 0 ? "系统默认" : InputDevice)} 总线={(CaptureBus.Length == 0 ? "自动" : CaptureBus)} 断句={SilenceFinalMs}ms");
+                     $"后端={CaptureBackend} 设备={(InputDevice.Length == 0 ? "系统默认" : InputDevice)} 总线={(CaptureBus.Length == 0 ? "自动" : CaptureBus)} 断句={SilenceFinalMs}ms");
         }
         catch (Exception ex)
         {
@@ -119,6 +124,7 @@ internal static class VoiceCoreConfig
             sb.AppendLine("showStatus=" + (ShowStatus ? "true" : "false"));
             sb.AppendLine("monitorMic=" + (MonitorMic ? "true" : "false"));
             sb.AppendLine("micRateAuto=" + (MicRateAuto ? "true" : "false"));
+            sb.AppendLine("captureBackend=" + CaptureBackend);
             sb.AppendLine("inputDevice=" + InputDevice);
             sb.AppendLine("captureBus=" + CaptureBus);
             sb.AppendLine("modelDir=" + ModelDir);
@@ -139,6 +145,7 @@ internal static class VoiceCoreConfig
         ShowStatus = false;
         MonitorMic = false;
         MicRateAuto = true;
+        CaptureBackend = "godot";
         InputDevice = "";
         CaptureBus = "";
         ModelDir = "";

@@ -164,6 +164,23 @@ public static class VoiceApi
         }
     }
 
+    /// <summary>采集后端配置："godot"（AudioStreamMicrophone）或 "wasapi"（Windows 共享模式）。修改后需要重启游戏生效。</summary>
+    public static string CaptureBackend
+    {
+        get => VoiceCoreConfig.CaptureBackend;
+        set
+        {
+            var v = (value ?? "").Trim().ToLowerInvariant();
+            if (v != "wasapi" && v != "godot") v = "godot";
+            if (VoiceCoreConfig.CaptureBackend == v) return;
+            VoiceCoreConfig.CaptureBackend = v;
+            VoiceCoreConfig.Save();
+        }
+    }
+
+    /// <summary>当前实际使用的采集后端（只读，用于界面显示）。</summary>
+    public static string CaptureBackendName => Service?.Backend ?? VoiceCoreConfig.CaptureBackend;
+
     /// <summary>
     /// 调试用：麦克风测试窗开着时为 true，即使不在对局里也让前置继续采集、继续识别。
     /// 不写进配置，窗关了就自动恢复。
@@ -209,4 +226,12 @@ public static class VoiceApi
 
     /// <summary>丢掉管道里还没处理的旧音频（换场景、刚开一局时用）。</summary>
     public static void Flush(string? why = null) => Service?.Flush(why);
+
+    /// <summary>调试/自动化用：直接构造一条识别结果并派发给订阅者（不经过麦克风与 Vosk）。</summary>
+    public static void SimulateUtterance(string text, bool isFinal, float peak = 0.5f, double lagMs = -1)
+    {
+        var clean = TextNormalize.Clean(text ?? "");
+        var utt = new VoiceUtterance(text ?? "", clean, isFinal, Math.Clamp(peak, 0f, 1f), Math.Clamp(peak, 0f, 1f), 0.5, lagMs);
+        RaiseUtterance(utt);
+    }
 }
