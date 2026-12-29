@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -70,6 +70,7 @@ public partial class VoiceService : Node
     // WASAPI 断流检测：首帧到达后若连续这么久没有新帧，就判定断流并回退/重建。
     private double _wasapiLastFrameMs = -1;
     private double _wasapiLastRebuildMs = -1;
+    private double _captureStartedMs = -1;
     private int _wasapiRebuilds;
     private const double WasapiStallMs = 2500;
     private const double WasapiRebuildCooldownMs = 5000;
@@ -197,6 +198,8 @@ public partial class VoiceService : Node
             _wasapi = capture;
             _wasapiResampler = new LinearPcm16Resampler(Math.Max(4000, result.SampleRate), 16000);
             _usingWasapi = true;
+            _wasapiLastFrameMs = -1;
+            _captureStartedMs = (double)System.Environment.TickCount64;
             detail = result.Describe();
             return true;
         }
@@ -410,10 +413,18 @@ public partial class VoiceService : Node
         var nowMs = (double)System.Environment.TickCount64;
         if (count <= 0)
         {
-            // 正常空读：WASAPI 10ms 一包，主线程偶尔读空不算断流；只有持续无帧才处理。
-            if (_wasapiLastFrameMs > 0 && nowMs - _wasapiLastFrameMs >= WasapiStallMs)
-                RecoverWasapi(nowMs, $"连续 {nowMs - _wasapiLastFrameMs:0}ms 没有读到音频帧（缓冲 {capture.Available}）");
-            WarnIfNoAudio();
+            // 正常空读：WASAPI 10ms 一包，主线程偶尔读空不算断流；
+            // 只有「拿到过帧之后」持续无帧才处理；从未拿到帧则按 6 秒启动超时提示一次。
+            if (_wasapiLastFrameMs > 0)
+            {
+                if (nowMs - _wasapiLastFrameMs >= WasapiStallMs)
+                    RecoverWasapi(nowMs, $"连续 {nowMs - _wasapiLastFrameMs:0}ms 没有读到音频帧（缓冲 {capture.Available}）");
+            }
+            else if (nowMs - _captureStartedMs >= 6000 && !_noAudioWarned)
+            {
+                _noAudioWarned = true;
+                Log.Warn($"WASAPI 启动后 6 秒内没有读到任何音频帧（设备被独占 / 驱动没开 / 系统里选错了输入设备）");
+            }
             return;
         }
 
