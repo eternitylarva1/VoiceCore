@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -66,6 +66,13 @@ public partial class VoiceService : Node
     private int _rateCorrections;
     private bool _audioSeen;
     private bool _backlogWarned;
+
+    // WASAPI 断流检测：首帧到达后若连续这么久没有新帧，就判定断流并回退/重建。
+    private double _wasapiLastFrameMs = -1;
+    private double _wasapiLastRebuildMs = -1;
+    private int _wasapiRebuilds;
+    private const double WasapiStallMs = 2500;
+    private const double WasapiRebuildCooldownMs = 5000;
 
     private StatusHud? _hud;
     private double _hudAt;
@@ -200,8 +207,44 @@ public partial class VoiceService : Node
         }
     }
 
-    private void FallbackToEngine(string why)
+    /// <summary>
+    /// WASAPI 断流处理：先尝试重建一次 WASAPI（设备可能短暂失灵）；重建仍无帧或超过次数，
+    /// 回落到 Godot 采集。冷却期内不重复重建，避免在设备彻底失效时反复折腾。
+    /// </summary>
+    private void RecoverWasapi(double nowMs, string why)
     {
+        if (_wasapiLastRebuildMs > 0 && nowMs - _wasapiLastRebuildMs < WasapiRebuildCooldownMs) return;
+        _wasapiLastRebuildMs = nowMs;
+
+        if (_wasapiRebuilds < 1)
+        {
+            _wasapiRebuilds++;
+            Log.Warn($"WASAPI 断流（{why}）：尝试重建采集…");
+            try
+            {
+                var old = _wasapi;
+                _wasapi = null;
+                _wasapiResampler = null;
+                old?.Dispose();
+                if (TryStartWasapi(out var detail))
+                {
+                    _wasapiLastFrameMs = nowMs;
+                    Flush("WASAPI 重建");
+                    Log.Info($"WASAPI 重建成功：{detail}");
+                    return;
+                }
+                Log.Warn($"WASAPI 重建失败：{detail}；改为回落 Godot");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"WASAPI 重建异常：{ex.Message}；改为回落 Godot");
+            }
+        }
+
+        FallbackToEngine(why);
+    }
+
+    private void FallbackToEngine(string why)    {
         Log.Warn($"WASAPI 采集中断：{why}；回落到 Godot 采集（需要重启游戏才能回到 WASAPI）");
         try { _wasapi?.Dispose(); } catch { }
         _wasapi = null;
@@ -364,11 +407,18 @@ public partial class VoiceService : Node
 
         if (_wasapiMono.Length < 8192) _wasapiMono = new float[8192];
         var count = capture.Read(_wasapiMono);
+        var nowMs = (double)System.Environment.TickCount64;
         if (count <= 0)
         {
+            // 正常空读：WASAPI 10ms 一包，主线程偶尔读空不算断流；只有持续无帧才处理。
+            if (_wasapiLastFrameMs > 0 && nowMs - _wasapiLastFrameMs >= WasapiStallMs)
+                RecoverWasapi(nowMs, $"连续 {nowMs - _wasapiLastFrameMs:0}ms 没有读到音频帧（缓冲 {capture.Available}）");
             WarnIfNoAudio();
             return;
         }
+
+        _wasapiLastFrameMs = nowMs;
+        _noAudioWarned = false;
 
         if (!_audioSeen)
         {
@@ -623,7 +673,11 @@ public partial class VoiceService : Node
     {
         var seconds = _uttSamples / 16000.0;
         var rms = _uttSamples > 0 ? (float)Math.Sqrt(_uttSq / _uttSamples) : 0f;
-        return new VoiceUtterance(raw, TextNormalize.Clean(raw), isFinal, _uttPeak, rms, seconds, lagMs);
+        // SpeakEndMs：成句 = 语音结束时刻（由 LagMs 反推），半截 = 读取结果时的时间。
+        long speakEnd = 0;
+        if (isFinal && lagMs >= 0) speakEnd = System.Environment.TickCount64 - (long)Math.Round(lagMs);
+        else if (!isFinal) speakEnd = System.Environment.TickCount64;
+        return new VoiceUtterance(raw, TextNormalize.Clean(raw), isFinal, _uttPeak, rms, seconds, lagMs, speakEnd);
     }
 
     private void AccumulateUtterance(short[] pcm, int count)

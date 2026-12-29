@@ -7,7 +7,7 @@ namespace VoiceCore;
 /// <summary>一句被听到的话。</summary>
 public readonly struct VoiceUtterance
 {
-    internal VoiceUtterance(string raw, string text, bool isFinal, float peak, float rms, double seconds, double lagMs)
+    internal VoiceUtterance(string raw, string text, bool isFinal, float peak, float rms, double seconds, double lagMs, long speakEndMs = 0)
     {
         Raw = raw;
         Text = text;
@@ -16,6 +16,7 @@ public readonly struct VoiceUtterance
         Rms = rms;
         Seconds = seconds;
         LagMs = lagMs;
+        SpeakEndMs = speakEndMs;
     }
 
     /// <summary>识别器原样吐出来的文本（可能带空格）。</summary>
@@ -38,6 +39,12 @@ public readonly struct VoiceUtterance
 
     /// <summary>说完到成句的延迟（毫秒）；半截结果为 -1。</summary>
     public double LagMs { get; }
+
+    /// <summary>
+    /// 语音结束时刻（本机毫秒时钟，见 Environment.TickCount64）；成句 = 说完时刻，半截 = 生成该结果时读到的时刻。
+    /// 0 表示未知。跨回合/跨战斗的迟到判断用它，而不是用识别出的时刻。
+    /// </summary>
+    public long SpeakEndMs { get; }
 
     public override string ToString() =>
         $"{(IsFinal ? "成句" : "半截")}「{Text}」峰值 {Peak:0.000} RMS {Rms:0.000} 时长 {Seconds:0.00}s";
@@ -231,7 +238,10 @@ public static class VoiceApi
     public static void SimulateUtterance(string text, bool isFinal, float peak = 0.5f, double lagMs = -1)
     {
         var clean = TextNormalize.Clean(text ?? "");
-        var utt = new VoiceUtterance(text ?? "", clean, isFinal, Math.Clamp(peak, 0f, 1f), Math.Clamp(peak, 0f, 1f), 0.5, lagMs);
+        long speakEnd = 0;
+        if (isFinal && lagMs >= 0) speakEnd = Environment.TickCount64 - (long)Math.Round(lagMs);
+        else if (!isFinal) speakEnd = Environment.TickCount64;
+        var utt = new VoiceUtterance(text ?? "", clean, isFinal, Math.Clamp(peak, 0f, 1f), Math.Clamp(peak, 0f, 1f), 0.5, lagMs, speakEnd);
         RaiseUtterance(utt);
     }
 }
