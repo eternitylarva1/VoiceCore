@@ -184,6 +184,15 @@ internal sealed class MicCapture : IDisposable
     /// <summary>当前抽帧倍数：1 表示没抽。见 <see cref="DetectFrameRepeat"/>。</summary>
     public int SourceDecimation => _decimation;
 
+    public void ResetRateMode(int rate)
+    {
+        _repeatLocked = false;
+        _quietWindows = 0;
+        _decimation = 1;
+        _calibrations = 0;
+        ApplyRate(Math.Max(4000, rate));
+    }
+
     /// <summary>别再让帧重复判定改比例（两套机制同时生效会把语音拉成 k×d 倍慢）。</summary>
     public void LockRateFromSearch()
     {

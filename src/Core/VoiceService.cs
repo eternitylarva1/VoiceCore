@@ -20,11 +20,11 @@ public partial class VoiceService : Node
     private const float PeakDecay = 0.9f;
 
     /// <summary>每说满几句就把识别器整个重建一次（几毫秒的代价，换掉内部可能积的东西）。</summary>
-    private const int RebuildEveryFinals = 15;
+    private const int RebuildEveryFinals = RecognitionPolicy.RebuildEveryFinals;
 
     private static VoiceService? _instance;
 
-    private readonly short[] _pcmBuffer = new short[8192];
+    private readonly short[] _pcmBuffer = new short[RecognitionPolicy.PcmBatchSamples];
     private float[] _monoBuffer = Array.Empty<float>();
 
     private MicCapture? _mic;
@@ -38,16 +38,45 @@ public partial class VoiceService : Node
     private string? _fatal;
 
     private float _peak;
-    private float _noiseFloor = 0.004f;
-    private double _lastLoudMs;
-    private double _lastSpeechMs;
+    private float _noiseFloor = RecognitionPolicy.InitialNoise;
+    private long _lastLoudMs;
+    private long _lastSpeechMs;
     private long _lastPartialSeq;
+    private long _engineLastFrameMs;
+
+    private void FeedAudio(ReadOnlySpan<float> raw, ReadOnlySpan<float> feed,
+        LinearPcm16Resampler resampler, int rawRate, int buffered)
+    {
+        var peak = 0f;
+        foreach (var x in raw) peak = MathF.Max(peak, MathF.Abs(x));
+        _peak = MathF.Max(peak, _peak * PeakDecay);
+        var threshold = RecognitionPolicy.UpdateThreshold(peak, ref _noiseFloor);
+        var now = System.Environment.TickCount64;
+        rawRate = Math.Max(1, rawRate);
+        var packetEnd = now - buffered * 1000L / rawRate;
+        var length = raw.Length;
+        long SampleAt(int i) => packetEnd - (length - i - 1) * 1000L / rawRate;
+        long packetOnset = 0, packetLoud = 0;
+        if (peak > threshold)
+        {
+            for (int i = 0; i < length; ++i)
+                if (MathF.Abs(raw[i]) > threshold) { packetOnset = SampleAt(i); break; }
+            for (int i = length - 1; i >= 0; --i)
+                if (MathF.Abs(raw[i]) > threshold) { packetLoud = SampleAt(i); break; }
+            _lastLoudMs = Math.Max(_lastLoudMs, packetLoud);
+        }
+        resampler.AddSamples(feed);
+        while (true)
+        {
+            var n = resampler.ReadSamples(_pcmBuffer);
+            if (n <= 0) break;
+            _asr?.Enqueue(_pcmBuffer, n, new VoskAsr.Timing(packetOnset, packetEnd, packetLoud, peak, 0, 0));
+        }
+    }
 
     /// <summary>最近一次成句的延迟（毫秒）：从「说完」到「拿到结果」。半截结果不更新它。</summary>
     private double _lastLagMs = -1;
 
-    /// <summary>这次 RequestFinal 用的「说完」时刻；Final 被消费前 _lastLoudMs 已经被清空，不能靠它算延迟。</summary>
-    private double _finalLagStartMs = -1;
     private double _lastDiagMs;
     private int _finalsSinceRebuild;
     private int _grammarVersion = -1;
@@ -55,15 +84,11 @@ public partial class VoiceService : Node
     private bool _gated;
     private bool _noAudioWarned;
 
-    // 逐句统计（峰值 / RMS / 时长），成句后清零。
-    private float _uttPeak;
-    private double _uttSq;
-    private long _uttSamples;
-
     // 采集率实测校正
     private long _rateFrames;
     private double _rateStartedAt = -1;
-    private int _rateCorrections;
+    private long _rateDropped;
+    private bool _rateLogged;
     private bool _audioSeen;
     private bool _backlogWarned;
 
@@ -129,7 +154,7 @@ public partial class VoiceService : Node
 
             Pinyin.Preload();
 
-            // 采集后端：WASAPI 是额外选项；打不开就回落引擎采集。
+            // 采集后端：与 VoiceWish 一致，默认使用 WASAPI；打不开就回落引擎采集。
             if (VoiceCoreConfig.CaptureBackend == "wasapi")
             {
                 if (TryStartWasapi(out var wasapiError))
@@ -298,11 +323,12 @@ public partial class VoiceService : Node
                 _vocab = VoskAsr.LoadVocabulary(safe, out _);
 
                 var asr = new VoskAsr();
+                var version = GrammarRegistry.Version;
                 var grammar = GrammarRegistry.BuildGrammar(_vocab);
                 asr.Load(safe, grammar);
 
+                _grammarVersion = version;
                 _asr = asr;
-                _grammarVersion = GrammarRegistry.Version;
                 _wordCount = GrammarRegistry.AllWords().Count;
                 Status = "在听";
                 Log.Info($"语音模型就绪（{(grammar == null ? "自由识别" : "语法模式")}，词 {_wordCount} 个）");
@@ -354,13 +380,22 @@ public partial class VoiceService : Node
             }
             return;
         }
+        if (!_gated)
+        {
+            Flush("恢复监听");
+            _captureStartedMs = _engineLastFrameMs = System.Environment.TickCount64;
+            _wasapiLastFrameMs = 0;
+            _noAudioWarned = false;
+        }
         _gated = true;
 
         if (GrammarRegistry.Version != _grammarVersion) ApplyGrammar();
 
+        TickRecognition(); // Consume completed results before pulling more input.
         if (_usingWasapi) TickCaptureWasapi();
         else TickCapture();
         TickRecognition();
+        MaybeFinalizeOnSilence(); // Also when no audio frame is available.
     }
 
     private void ApplyGrammar()
@@ -369,6 +404,7 @@ public partial class VoiceService : Node
         if (asr == null || !asr.Ready) return;
 
         _grammarVersion = GrammarRegistry.Version;
+        ClearCaptureAndStats(resetSearch: true);
         var words = GrammarRegistry.AllWords();
         _wordCount = words.Count;
 
@@ -408,7 +444,9 @@ public partial class VoiceService : Node
             return;
         }
 
-        if (_wasapiMono.Length < 8192) _wasapiMono = new float[8192];
+        if (_wasapiMono.Length == 0) _wasapiMono = new float[RecognitionPolicy.PcmBatchSamples];
+        var dropped = capture.TrimBacklog();
+        if (dropped > 0) ResetAfterBacklog(dropped, "WASAPI", resampler);
         var count = capture.Read(_wasapiMono);
         var nowMs = (double)System.Environment.TickCount64;
         if (count <= 0)
@@ -422,8 +460,7 @@ public partial class VoiceService : Node
             }
             else if (nowMs - _captureStartedMs >= 6000 && !_noAudioWarned)
             {
-                _noAudioWarned = true;
-                Log.Warn($"WASAPI 启动后 6 秒内没有读到任何音频帧（设备被独占 / 驱动没开 / 系统里选错了输入设备）");
+                RecoverWasapi(nowMs, "启动后 6 秒没有音频帧");
             }
             return;
         }
@@ -437,37 +474,149 @@ public partial class VoiceService : Node
             Log.Info($"已收到麦克风音频帧（WASAPI 首帧 {count}）");
         }
 
-        var peak = 0f;
-        for (var i = 0; i < count; i++)
-        {
-            var abs = MathF.Abs(_wasapiMono[i]);
-            if (abs > peak) peak = abs;
-        }
-
-        _peak = MathF.Max(peak, _peak * PeakDecay);
-        if (peak > _uttPeak) _uttPeak = peak;
-
-        if (peak < _noiseFloor * 1.7f) _noiseFloor = _noiseFloor * 0.995f + peak * 0.005f;
-        var loudAt = MathF.Max(0.004f, _noiseFloor * 1.6f);
-        if (peak > loudAt)
-        {
-            var heardAt = Time.GetTicksMsec();
-            _lastLoudMs = heardAt;
-            _lastSpeechMs = heardAt;
-        }
-
-        var span = new ReadOnlySpan<float>(_wasapiMono, 0, count);
-        resampler.AddSamples(span);
-        while (true)
-        {
-            var n = resampler.ReadSamples(_pcmBuffer);
-            if (n <= 0) break;
-            _asr?.Enqueue(_pcmBuffer, n);
-            AccumulateUtterance(_pcmBuffer, n);
-        }
-
-        MaybeFinalizeOnSilence();
+        var samples = _wasapiMono.AsSpan(0, count);
+        FeedAudio(samples, samples, resampler, capture.SampleRate, capture.Available);
         DiagnoseAudio(capture.Available);
+    }
+
+    private readonly List<float> _searchBuffer = new();
+    private double _searchStartedAt = -1;
+    private int _searchState; // 0 未开始 / 1 收集中 / 2 解码中 / 3 结束
+    private int _searchCap = 16000;
+    private int _searchMeasuredFps;
+    private RateSearchRun? _searchRun;
+    private sealed class RateSearchRun
+    {
+        public volatile bool Done;
+        public int Factor = 1;
+        public string Summary = "";
+    }
+    private bool? _autoRateApplied;
+    private bool _ratePinnedBySearch;
+
+    private void CollectForRateSearch(int count)
+    {
+        if (count <= 0 || _searchBuffer.Count >= _searchCap) return;
+        if (_searchCap <= 0) _searchCap = 16000;
+        for (var i = 0; i < count && _searchBuffer.Count < _searchCap; i++) _searchBuffer.Add(_monoBuffer[i]);
+    }
+
+    /// <summary>
+    ///     启动后攒约 2 秒语音，对 1/2/4/8/13 倍慢放各跑一遍临时解码，取「成词数 + 置信度」最高者，
+    ///     把重采样源率定成「实测帧率 ÷ 倍速」。解码放后台线程，别在采集帧里卡住音频。
+    ///     一个词都解不出来就什么都不改，沿用实测采集率校正那套。
+    /// </summary>
+    private void TickRateSearch(MicCapture mic)
+    {
+        if (!VoiceCoreConfig.MicRateAuto || _searchState == 3 || DisplayServer.GetName() == "headless" || AudioServer.GetDriverName() == "Dummy") return;
+
+        if (_searchState == 0)
+        {
+            if (_asr?.Ready != true) return;
+            var now = Time.GetTicksMsec() / 1000.0;
+            if (_searchStartedAt < 0) _searchStartedAt = now;
+            // 等一句人说话再开始攒：全是静音的话五个候选都是 0 词，白跑一趟。
+            // 最多等 60 秒（一直没声音就随它去，反正后面还有实测采集率校正兜底）。
+            if (_peak < 0.02f && now - _searchStartedAt < 60) return;
+
+            _searchState = 1;
+            _searchBuffer.Clear();
+            _searchStartedAt = now;
+            _searchCap = 2 * 768000 + MicCapture.InputMixRate;
+            Log.Info("倍速搜索：开始攒 2 秒语音");
+            return;
+        }
+
+        if (_searchState == 1)
+        {
+            var elapsed = Time.GetTicksMsec() / 1000.0 - _searchStartedAt;
+            if (elapsed < 2.0) return;
+            if (_searchBuffer.Count < 8000)
+            {
+                if (elapsed < 10.0) return; // 还是一片静音，再等等
+                _searchState = 3;
+                Log.Warn("倍速搜索：10 秒还没攒到音频（麦克风没声音？），跳过，沿用实测采集率校正");
+                return;
+            }
+
+            if (_searchBuffer.Count >= _searchCap)
+            {
+                _searchState = 3;
+                _searchBuffer.Clear();
+                Log.Warn("倍速搜索样本已截断，跳过有偏的速率估计，沿用实测采集率校正");
+                return;
+            }
+            _searchMeasuredFps = (int)Math.Round(_searchBuffer.Count / elapsed);
+            var samples = _searchBuffer.ToArray();
+            _searchBuffer.Clear();
+            _searchState = 2;
+            StartRateSearchDecode(samples, _searchMeasuredFps);
+            return;
+        }
+
+        if (_searchState != 2 || _searchRun is not { Done: true } run) return;
+
+        _searchState = 3;
+        var factor = run.Factor;
+        if (factor > 1)
+        {
+            var rate = RateSearch.SourceRateFor(_searchMeasuredFps, factor);
+            _ratePinnedBySearch = true;
+            // 比例已经由搜索定死：关掉帧重复抽帧与自动校正，免得两套机制各改一次。
+            mic.LockRateFromSearch();
+            mic.SetSourceRate(rate);
+            Flush("原版采集率校正");
+            Log.Info($"{run.Summary}（重采样源率 {rate} Hz，本次会话不再自动校正）");
+        }
+        else
+        {
+            Log.Info(run.Summary);
+        }
+    }
+
+    private void StartRateSearchDecode(float[] samples, int measuredFps)
+    {
+        var run = new RateSearchRun();
+        _searchRun = run;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var words = new int[RateSearch.Factors.Length];
+                var confidence = new double[RateSearch.Factors.Length];
+
+                for (var i = 0; i < RateSearch.Factors.Length; i++)
+                {
+                    if (measuredFps / RateSearch.Factors[i] < 4000) break;
+                    var rate = RateSearch.SourceRateFor(measuredFps, RateSearch.Factors[i]);
+                    // 每档按「这段音频慢放后有多长」精确开缓冲，别为最慢那档一次性开个大数组。
+                    var capacity = (int)Math.Min(int.MaxValue / 2, (long)samples.Length * 16000 / rate + 1024);
+                    var buffer = new short[Math.Max(1024, capacity)];
+                    var count = RateSearch.FillPcm(samples, samples.Length, rate, buffer);
+                    var decoded = _asr?.DecodeOnce(buffer, count) ?? DecodeResult.Empty;
+                    words[i] = RateSearch.CountWords(decoded.Text.Replace("[unk]", ""));
+                    confidence[i] = decoded.Confidence;
+                }
+
+                var chosen = RateSearch.Choose(words, confidence);
+                run.Summary = RateSearch.Format(words, chosen);
+                run.Factor = chosen;
+            }
+            catch (Exception ex)
+            {
+                run.Summary = "倍速搜索：解码失败（" + ex.Message + "），沿用现有逻辑";
+                run.Factor = 1;
+            }
+            finally
+            {
+                run.Done = true;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "VoiceCoreRateSearch"
+        };
+        thread.Start();
     }
 
     private void TickCapture()
@@ -475,26 +624,34 @@ public partial class VoiceService : Node
         var mic = _mic;
         if (mic?.Capture == null) return;
 
+        if (_autoRateApplied != VoiceCoreConfig.MicRateAuto)
+        {
+            _autoRateApplied = VoiceCoreConfig.MicRateAuto;
+            _ratePinnedBySearch = false;
+            _searchRun = null; // A previous background search cannot reapply a discarded rate.
+            AbortRateCollection();
+            _searchState = 0;
+            _searchStartedAt = -1;
+            mic.ResetRateMode(VoiceCoreConfig.MicRateAuto ? MicCapture.InputMixRate : MicCapture.OutputMixRate);
+            Flush("Godot 采集率模式已切换");
+        }
         var available = mic.Capture.GetFramesAvailable();
         if (available <= 0)
         {
-            WarnIfNoAudio();
+            if (System.Environment.TickCount64 - _engineLastFrameMs >= 6000) WarnIfNoAudio();
             return;
         }
+        _engineLastFrameMs = System.Environment.TickCount64;
+        _noAudioWarned = false;
 
-        // 积压保护：缓冲里堆超过「采集率的一半秒」的旧数据，说明这一帧没跟上。
-        // 旧数据留着只会让识别越来越滞后，从头部丢掉，只留最新的一小段。
-        var mixRate = Math.Max(8000, mic.Resampler.SourceRate);
-        if (available > mixRate / 2)
+        var mixRate = Math.Max(8000, mic.Resampler.SourceRate * mic.SourceDecimation);
+        if (_ratePinnedBySearch) mixRate = Math.Max(mixRate, _searchMeasuredFps);
+        var drop = RecognitionPolicy.BacklogDrop(available, mixRate);
+        if (drop > 0)
         {
-            var drop = available - mixRate / 8;
-            mic.Capture.GetBuffer(drop);
-            _rateFrames += drop;
-            if (!_backlogWarned)
-            {
-                _backlogWarned = true;
-                Log.Warn($"音频积压 {available} 帧（>{mixRate / 2}），丢弃最旧的 {drop} 帧；后续同类情况不再逐条记");
-            }
+            var dropped = mic.Capture.GetBuffer(drop).Length;
+            _rateDropped += dropped / mic.SourceDecimation;
+            ResetAfterBacklog(dropped, "Godot", mic.Resampler);
             available = mic.Capture.GetFramesAvailable();
             if (available <= 0) return;
         }
@@ -506,94 +663,90 @@ public partial class VoiceService : Node
         }
 
         // 一帧里把缓冲读干净（最多 12 次 ≈ 1 秒），低帧率时光读 4096 帧会越欠越多。
-        for (var pass = 0; pass < 12; pass++)
+        for (var pass = 0; pass < RecognitionPolicy.EngineMaxPasses; pass++)
         {
             available = mic.Capture.GetFramesAvailable();
             if (available <= 0) break;
 
-            var frames = Math.Min(available, 4096);
+            var frames = Math.Min(available, RecognitionPolicy.EngineBatchFrames);
             var data = mic.Capture.GetBuffer(frames);
             if (data.Length == 0) break;
 
             if (_monoBuffer.Length < data.Length) _monoBuffer = new float[data.Length];
-            var peak = 0f;
             for (var i = 0; i < data.Length; i++)
-            {
-                var mono = (data[i].X + data[i].Y) * 0.5f;
-                _monoBuffer[i] = mono;
-                var abs = MathF.Abs(mono);
-                if (abs > peak) peak = abs;
-            }
-
-            _peak = MathF.Max(peak, _peak * PeakDecay);
-            if (peak > _uttPeak) _uttPeak = peak;
-
-            // 说话判定：底噪只跟着明显比它小的声音走，阈值压到 1.6 倍并保留绝对下限。
-            if (peak < _noiseFloor * 1.7f) _noiseFloor = _noiseFloor * 0.995f + peak * 0.005f;
-            var loudAt = MathF.Max(0.004f, _noiseFloor * 1.6f);
-            if (peak > loudAt)
-            {
-                var heardAt = Time.GetTicksMsec();
-                _lastLoudMs = heardAt;
-                _lastSpeechMs = heardAt;
-            }
-
+                _monoBuffer[i] = (data[i].X + data[i].Y) * 0.5f;
             var span = new ReadOnlySpan<float>(_monoBuffer, 0, data.Length);
-            var repeat = mic.DetectFrameRepeat(span);
+            var previousDecimation = mic.SourceDecimation;
+            var repeat = VoiceCoreConfig.MicRateAuto ? mic.DetectFrameRepeat(span) : null;
             if (repeat != null)
             {
                 Log.Warn(repeat);
                 // 抽取生效后进入重采样器的帧率低了 d 倍：源率同步改掉，否则实测速率会突然变成 1/d。
-                mic.SetSourceRate(Math.Max(4000, mic.Resampler.SourceRate / mic.SourceDecimation));
-                _rateFrames = 0;
+                mic.SetSourceRate(Math.Max(4000, mic.Resampler.SourceRate * previousDecimation / mic.SourceDecimation));
+                _asr?.ResetPending();
+                ResetUtteranceStats();
+                _rateFrames = _rateDropped = 0;
                 _rateStartedAt = -1;
             }
 
             var feed = mic.SourceDecimation > 1 ? mic.Preprocess(span) : span;
+            if (_searchState == 1) CollectForRateSearch(data.Length);
             _rateFrames += feed.Length;
-            mic.Resampler.AddSamples(feed);
-
-            while (true)
-            {
-                var count = mic.Resampler.ReadSamples(_pcmBuffer);
-                if (count <= 0) break;
-                _asr?.Enqueue(_pcmBuffer, count);
-                AccumulateUtterance(_pcmBuffer, count);
-            }
+            FeedAudio(span, feed, mic.Resampler, mixRate, mic.Capture.GetFramesAvailable());
         }
-
-        MaybeCalibrateRate(mic);
-        MaybeFinalizeOnSilence();
+        TickRateSearch(mic);
+        if (!_ratePinnedBySearch) MaybeCalibrateRate(mic);
         DiagnoseAudio(mic.Capture.GetFramesAvailable());
     }
 
-    /// <summary>每秒量一次实际采集率，比例对不上就地校正（否则送进 Vosk 的是变速音频）。</summary>
+    private void ResetAfterBacklog(int dropped, string backend, LinearPcm16Resampler resampler)
+    {
+        if (dropped <= 0) return;
+        resampler.Clear();
+        _asr?.ResetPending();
+        ResetUtteranceStats();
+        AbortRateCollection();
+        if (_backlogWarned) return;
+        _backlogWarned = true;
+        Log.Warn($"{backend} 音频积压：丢弃最旧 {dropped} 帧，重置断点前的识别状态");
+    }
+
     private void MaybeCalibrateRate(MicCapture mic)
     {
-        if (!VoiceCoreConfig.MicRateAuto) return;
-
-        var now = Time.GetTicksMsec();
+        if (!VoiceCoreConfig.MicRateAuto || DisplayServer.GetName() == "headless" || AudioServer.GetDriverName() == "Dummy") return;
+        var now = System.Environment.TickCount64;
         if (_rateStartedAt < 0)
         {
             _rateStartedAt = now;
-            _rateFrames = 0;
+            _rateFrames = _rateDropped = 0;
             return;
         }
-
-        var elapsed = now - _rateStartedAt;
-        if (elapsed < 2000) return;
-
-        var fps = _rateFrames * 1000.0 / elapsed;
+        var elapsed = (now - _rateStartedAt) / 1000.0;
+        if (elapsed < 2.0) return;
+        var kept = _rateFrames;
+        var dropped = _rateDropped;
+        _rateFrames = _rateDropped = 0;
         _rateStartedAt = now;
-        _rateFrames = 0;
-
-        if (fps < 4000 || _rateCorrections >= 3) return;
-        var claimed = mic.Resampler.SourceRate;
-        if (Math.Abs(fps - claimed) <= Math.Max(600, claimed * 0.15)) return;
-
-        _rateCorrections++;
-        var message = mic.Calibrate(fps);
-        if (message != null) Log.Warn(message);
+        var rate = RecognitionPolicy.MeasuredRate(kept, dropped, elapsed);
+        if (rate is not { } measured)
+        {
+            if (!_rateLogged && dropped > kept)
+            {
+                _rateLogged = true;
+                Log.Warn($"Godot 采集率测量不可信：保留 {kept} 帧，丢弃 {dropped} 帧，本窗口不校正");
+            }
+            return;
+        }
+        var message = mic.Calibrate(measured);
+        if (message != null)
+        {
+            Flush("Godot 实测采集率变化");
+            Log.Warn(message);
+        }
+        if (_rateLogged && message == null) return;
+        _rateLogged = true;
+        Log.Info($"采集率：输入标称 {MicCapture.InputMixRate} Hz，实测 {measured:0} 帧/秒，" +
+                 $"抽帧 {mic.SourceDecimation}:1，重采样源率 {mic.Resampler.SourceRate} Hz");
     }
 
     /// <summary>
@@ -604,123 +757,95 @@ public partial class VoiceService : Node
     {
         var asr = _asr;
         if (asr == null || !asr.Ready) return;
-
-        // 「还在出字」的心跳：不管谁去消费半截结果，这里都能看到序号变化。
+        var now = System.Environment.TickCount64;
         var seq = asr.PartialSeq;
         if (seq != _lastPartialSeq)
         {
             _lastPartialSeq = seq;
-            _lastSpeechMs = Time.GetTicksMsec();
+            _lastSpeechMs = now;
         }
-
-        // 第二道闸：这一句挂太久就强行结掉，否则识别状态越拖越长、越玩越迟钝。
-        if (asr.PendingSeconds >= VoiceCoreConfig.MaxUtteranceSeconds)
-        {
-            _finalLagStartMs = Math.Max(_lastLoudMs, _lastSpeechMs);
-            asr.RequestFinal();
-            _lastLoudMs = 0;
-            _lastSpeechMs = 0;
-            Log.Info($"这一句挂了 {asr.PendingSeconds:0.0}s，强制结句");
-            return;
-        }
-
-        var lastActivity = Math.Max(_lastLoudMs, _lastSpeechMs);
-        if (lastActivity <= 0) return;
-
-        var now = Time.GetTicksMsec();
-        var quietFor = (int)(now - lastActivity);
-        if (quietFor < VoiceCoreConfig.SilenceFinalMs) return;
-        if (!asr.HasUtterance) return;
-        if (asr.PendingSeconds < 0.25) return;
-
-        _finalLagStartMs = lastActivity;
-        asr.RequestFinal();
-        _lastLoudMs = 0;
-        _lastSpeechMs = 0;
-        Log.Info($"静音 {VoiceCoreConfig.SilenceFinalMs}ms，主动结句（安静 {quietFor}ms，本句 {asr.PendingSeconds:0.0}s）");
+        var activity = Math.Max(_lastLoudMs, _lastSpeechMs);
+        var pending = asr.PendingSeconds;
+        var reason = RecognitionPolicy.DecideEnd(now, activity, pending,
+            VoiceCoreConfig.SilenceFinalMs, VoiceCoreConfig.MaxUtteranceSeconds);
+        if (reason == RecognitionPolicy.EndReason.None || !asr.RequestFinal()) return;
+        Log.Info($"主动结句：{reason}，本句 {pending:0.00}s，活动后 {(activity > 0 ? now - activity : -1)}ms，队列 {asr.QueuedChunks} 块");
     }
 
     private void TickRecognition()
     {
         var asr = _asr;
         if (asr == null) return;
-
-        while (asr.TryTakePartial(out var partial))
+        while (asr.TryTakeOrdered(out var result))
         {
-            if (string.IsNullOrWhiteSpace(partial)) continue;
-            _lastSpeechMs = Time.GetTicksMsec();
-            VoiceApi.RaiseUtterance(MakeUtterance(partial, false, -1));
-        }
-
-        var finals = 0;
-        while (asr.TryTake(out var text))
-        {
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            finals++;
-
-            var lagStart = _finalLagStartMs > 0 ? _finalLagStartMs : _lastLoudMs;
-            var lag = lagStart > 0 ? Time.GetTicksMsec() - lagStart : -1;
-            Log.Info($"听到：{text}" + (lag >= 0 ? $"（说完到成句约 {lag:0}ms）" : ""));
-
-            // 先派发再清管道：成句要带着这一句的音量统计出去。
-            if (lag >= 0) _lastLagMs = lag;
-            VoiceApi.RaiseUtterance(MakeUtterance(text, true, lag));
-        }
-
-        if (finals == 0) return;
-
-        _finalLagStartMs = -1;
-        Flush(null);
-
-        _finalsSinceRebuild += finals;
-        if (_finalsSinceRebuild >= RebuildEveryFinals)
-        {
-            _finalsSinceRebuild = 0;
-            asr.RebuildRecognizer();
-        }
-    }
-
-    private VoiceUtterance MakeUtterance(string raw, bool isFinal, double lagMs)
-    {
-        var seconds = _uttSamples / 16000.0;
-        var rms = _uttSamples > 0 ? (float)Math.Sqrt(_uttSq / _uttSamples) : 0f;
-        // SpeakEndMs：成句 = 语音结束时刻（由 LagMs 反推），半截 = 读取结果时的时间。
-        long speakEnd = 0;
-        if (isFinal && lagMs >= 0) speakEnd = System.Environment.TickCount64 - (long)Math.Round(lagMs);
-        else if (!isFinal) speakEnd = System.Environment.TickCount64;
-        return new VoiceUtterance(raw, TextNormalize.Clean(raw), isFinal, _uttPeak, rms, seconds, lagMs, speakEnd);
-    }
-
-    private void AccumulateUtterance(short[] pcm, int count)
-    {
-        _uttSamples += count;
-        for (var i = 0; i < count; i++)
-        {
-            var x = pcm[i] / 32768f;
-            _uttSq += x * x;
+            var final = result.IsFinal;
+            var text = result.Text;
+            var timing = result.Timing;
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                var end = final ? timing.LoudMs : timing.EndMs;
+                var lag = final && end > 0 ? (double)Math.Max(0, result.ProducedAtMs - end) : -1;
+                if (final)
+                {
+                    if (lag >= 0) _lastLagMs = lag;
+                    Log.Info($"听到：{text}（说完到解码 {lag:0}ms，派发等待 {System.Environment.TickCount64 - result.ProducedAtMs}ms）");
+                }
+                VoiceApi.RaiseUtterance(new VoiceUtterance(text, TextNormalize.Clean(text), final,
+                    timing.Peak, timing.Rms, timing.Seconds, lag, end) { SpeakStartMs = timing.StartMs });
+            }
+            if (!final) continue;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                // Vosk can end a span of silence while audio for the next phrase is already queued.
+                // Do not flush that queued audio just for an empty endpoint.
+                continue;
+            }
+            ClearCaptureAndStats(resetSearch: false);
+            if (++_finalsSinceRebuild >= RebuildEveryFinals)
+            {
+                _finalsSinceRebuild = 0;
+                asr.RebuildRecognizer();
+            }
+            else asr.ResetPending();
+            break;
         }
     }
 
     /// <summary>丢掉管道里所有「不是现在说的」音频与残留结果。</summary>
     public void Flush(string? why)
     {
+        ClearCaptureAndStats(resetSearch: true);
+        _asr?.ResetPending();
+        _rateFrames = _rateDropped = 0;
+        _rateStartedAt = -1;
+        if (why != null) Log.Info($"{why}：音频与识别缓存已清空");
+    }
+
+    private void AbortRateCollection()
+    {
+        if (_searchState != 1) return;
+        _searchState = 0;
+        _searchStartedAt = -1;
+        _searchBuffer.Clear();
+    }
+
+    private void ClearCaptureAndStats(bool resetSearch)
+    {
+        if (resetSearch) AbortRateCollection();
         _mic?.Capture?.ClearBuffer();
         _mic?.Resampler.Clear();
         _wasapi?.Clear();
         _wasapiResampler?.Clear();
-        _asr?.ResetPending();
+        ResetUtteranceStats();
+    }
 
+    private void ResetUtteranceStats()
+    {
         _peak = 0f;
         _lastLoudMs = 0;
         _lastSpeechMs = 0;
         _lastPartialSeq = _asr?.PartialSeq ?? 0;
-        _finalLagStartMs = -1;
 
-        _uttPeak = 0f;
-        _uttSq = 0;
-        _uttSamples = 0;
-
-        if (why != null) Log.Info($"{why}：音频与识别缓存已清空");
     }
 
     private void WarnIfNoAudio()
@@ -738,7 +863,7 @@ public partial class VoiceService : Node
 
         var loudAt = MathF.Max(0.004f, _noiseFloor * 1.6f);
         Log.Info($"麦克风诊断：缓冲 {available} 帧 队列 {_asr?.QueuedChunks ?? -1} 块 " +
-                 $"峰值 {_peak:0.000} 底噪 {_noiseFloor:0.000} 阈值 {loudAt:0.000} 本句 {_asr?.PendingSeconds ?? 0:0.0}s");
+                 $"丢队列 {_asr?.DroppedChunks ?? 0} 块 峰值 {_peak:0.000} 底噪 {_noiseFloor:0.000} 阈值 {loudAt:0.000} 本句 {_asr?.PendingSeconds ?? 0:0.0}s");
     }
 
     // ── 界面 ────────────────────────────────────────────────

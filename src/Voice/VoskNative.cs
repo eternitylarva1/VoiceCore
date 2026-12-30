@@ -59,6 +59,9 @@ internal static class VoskNative
         return ptr;
     }
 
+    [DllImport(Lib, EntryPoint = "vosk_recognizer_reset", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void Reset(IntPtr rec);
+
     public static void Quiet() => SetLogLevel(-1);
 
     /// <summary>打开模型。成功返回句柄，失败返回 IntPtr.Zero。</summary>

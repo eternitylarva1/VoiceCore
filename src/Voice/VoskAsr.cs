@@ -13,11 +13,22 @@ namespace VoiceCore.Voice;
 /// </summary>
 internal sealed class VoskAsr : IDisposable
 {
-    private const int SampleRate = 16000;
+    private const int SampleRate = RecognitionPolicy.PcmRate;
 
-    private readonly BlockingCollection<byte[]> _queue = new(256);
-    private readonly ConcurrentQueue<string> _finals = new();
-    private readonly ConcurrentQueue<string> _partials = new();
+    internal readonly record struct Timing(long StartMs, long EndMs, long LoudMs, float Peak, float Rms, double Seconds);
+    internal readonly record struct Output(string Text, bool IsFinal, Timing Timing, long ProducedAtMs, long Order);
+    private Timing _acceptedTiming;
+    private long _packetOrder, _lastPacketOrder, _spanSerial;
+    private long _metricSamples;
+    private double _metricSquare;
+    private long _outputOrder;
+    private long _droppedChunks;
+    public long DroppedChunks => Interlocked.Read(ref _droppedChunks);
+
+    private readonly BlockingCollection<(int Epoch, byte[] Data, Timing Timing, long EnqueuedAt, long Order, long Span)> _queue = new(RecognitionPolicy.QueueCapacity);
+    private int _epoch;
+    private readonly ConcurrentQueue<Output> _finals = new();
+    private readonly ConcurrentQueue<Output> _partials = new();
     private readonly object _lock = new();
     private string _lastPartial = "";
 
@@ -25,7 +36,7 @@ internal sealed class VoskAsr : IDisposable
     private IntPtr _recognizer = IntPtr.Zero;
     private Thread? _thread;
     private volatile bool _running;
-    private volatile bool _forceFinal;
+    private int _finalQueued;
     private long _acceptedSinceFinal;
     private long _decodeMs;
     private long _partialSeq;
@@ -46,7 +57,14 @@ internal sealed class VoskAsr : IDisposable
     public long PartialSeq => Interlocked.Read(ref _partialSeq);
 
     /// <summary>让识别线程把手里这句当场结掉，不等 Vosk 自己判句末。</summary>
-    public void RequestFinal() => _forceFinal = true;
+    public bool RequestFinal()
+    {
+        // Ordered behind audio already queued; no extra input packet is needed to wake the decoder.
+        if (!_running || Interlocked.Exchange(ref _finalQueued, 1) != 0) return false;
+        if (_queue.TryAdd((Volatile.Read(ref _epoch), Array.Empty<byte>(), default, Environment.TickCount64, Interlocked.Read(ref _packetOrder), Interlocked.Read(ref _spanSerial)))) return true;
+        Interlocked.Exchange(ref _finalQueued, 0);
+        return false;
+    }
 
     public void Load(string modelPath, string? grammarJson)
     {
@@ -76,7 +94,7 @@ internal sealed class VoskAsr : IDisposable
             var old = _recognizer;
             _recognizer = VoskNative.NewRecognizer(_model, SampleRate, grammarJson);
             if (old != IntPtr.Zero) VoskNative.FreeRecognizer(old);
-            _forceFinal = false;
+            ClearQueues();
             Interlocked.Exchange(ref _acceptedSinceFinal, 0);
         }
         Log.Info(string.IsNullOrEmpty(grammarJson) ? "识别器切到自由模式" : "识别词表已更新");
@@ -92,7 +110,7 @@ internal sealed class VoskAsr : IDisposable
             var old = _recognizer;
             _recognizer = VoskNative.NewRecognizer(_model, SampleRate, _grammar);
             if (old != IntPtr.Zero) VoskNative.FreeRecognizer(old);
-            _forceFinal = false;
+            ClearQueues();
             Interlocked.Exchange(ref _acceptedSinceFinal, 0);
             _finals.Clear();
             _partials.Clear();
@@ -101,30 +119,67 @@ internal sealed class VoskAsr : IDisposable
         Log.Info($"识别器已重建（状态清零，耗时 {Environment.TickCount64 - started}ms）");
     }
 
-    public void Enqueue(short[] buffer, int count)
+    public void Enqueue(short[] buffer, int count, Timing timing = default)
     {
         if (!_running || count <= 0) return;
         var bytes = new byte[count * 2];
         Buffer.BlockCopy(buffer, 0, bytes, 0, bytes.Length);
-        if (!_queue.TryAdd(bytes))
+        var packet = (Volatile.Read(ref _epoch), bytes, timing, Environment.TickCount64, Interlocked.Increment(ref _packetOrder), 0L);
+        if (!_queue.TryAdd(packet))
         {
-            _queue.TryTake(out _);
-            _queue.TryAdd(bytes);
+            if (_queue.TryTake(out var dropped))
+            {
+                if (dropped.Data.Length == 0) Interlocked.Exchange(ref _finalQueued, 0);
+                else Interlocked.Increment(ref _droppedChunks);
+            }
+            _queue.TryAdd(packet);
         }
     }
 
-    public bool TryTake(out string text) => _finals.TryDequeue(out text!);
+    public bool TryTake(out string text) => TryTakeText(_finals, out text);
+    public bool TryTakePartial(out string text) => TryTakeText(_partials, out text);
 
-    public bool TryTakePartial(out string text) => _partials.TryDequeue(out text!);
+    private static bool TryTakeText(ConcurrentQueue<Output> queue, out string text)
+    {
+        var ok = queue.TryDequeue(out var item);
+        text = item.Text ?? "";
+        return ok;
+    }
+
+    // Preserve publication order even when a partial from the next utterance is already available.
+    public bool TryTakeOrdered(out Output output)
+    {
+        var hasPartial = _partials.TryPeek(out var partial);
+        var hasFinal = _finals.TryPeek(out var final);
+        if (hasPartial && (!hasFinal || partial.Order < final.Order))
+            return _partials.TryDequeue(out output);
+        if (hasFinal && !hasPartial && _partials.TryPeek(out partial) && partial.Order < final.Order)
+            return _partials.TryDequeue(out output);
+        if (hasFinal) return _finals.TryDequeue(out output);
+        output = default;
+        return false;
+    }
 
     /// <summary>丢掉还没处理完的音频与残留结果（切场景/刚开一局时用）。</summary>
     public void ResetPending()
     {
+        lock (_lock)
+        {
+            ClearQueues();
+            if (_recognizer != IntPtr.Zero) VoskNative.Reset(_recognizer);
+        }
+    }
+
+    private void ClearQueues()
+    {
+        Interlocked.Increment(ref _epoch);
         while (_queue.TryTake(out _)) { }
         while (_finals.TryDequeue(out _)) { }
         while (_partials.TryDequeue(out _)) { }
         _lastPartial = "";
-        _forceFinal = false;
+        ClearDecodedSpan();
+        _lastPacketOrder = 0;
+        Interlocked.Exchange(ref _finalQueued, 0);
         Interlocked.Exchange(ref _acceptedSinceFinal, 0);
     }
 
@@ -174,68 +229,113 @@ internal sealed class VoskAsr : IDisposable
     {
         try
         {
-            foreach (var data in _queue.GetConsumingEnumerable())
+            foreach (var (epoch, data, timing, enqueuedAt, order, span) in _queue.GetConsumingEnumerable())
             {
                 if (!_running) break;
-
-                // 上层检测到静音，要求把这句结掉：直接取 final_result 并重置识别状态。
-                if (_forceFinal && Interlocked.Read(ref _acceptedSinceFinal) > 0)
-                {
-                    _forceFinal = false;
-                    string forced;
-                    lock (_lock)
-                    {
-                        if (_recognizer == IntPtr.Zero) continue;
-                        forced = Extract(VoskNative.FinalResult(_recognizer), "text");
-                    }
-                    Interlocked.Exchange(ref _acceptedSinceFinal, 0);
-                    _lastPartial = "";
-                    if (!string.IsNullOrWhiteSpace(forced))
-                    {
-                        Log.Info($"静音收句：{forced}");
-                        _finals.Enqueue(forced);
-                    }
-                }
-
-                string json;
-                bool isFinal;
-                var started = Environment.TickCount64;
                 lock (_lock)
                 {
-                    if (_recognizer == IntPtr.Zero) continue;
-                    isFinal = VoskNative.Accept(_recognizer, data, data.Length);
-                    json = isFinal
-                        ? VoskNative.Result(_recognizer)
-                        : VoskNative.PartialResult(_recognizer);
+                    if (epoch != _epoch || _recognizer == IntPtr.Zero) continue;
+                    if (data.Length == 0)
+                    {
+                        Interlocked.Exchange(ref _finalQueued, 0);
+                        // Skip a marker if Vosk has already ended the sentence or a gap
+                        // removed some of the audio the marker was waiting for.
+                        if (span != _spanSerial || order != _lastPacketOrder ||
+                            Interlocked.Exchange(ref _acceptedSinceFinal, 0) == 0) continue;
+                        var start = Environment.TickCount64;
+                        var forced = Extract(VoskNative.FinalResult(_recognizer), "text");
+                        if (!string.IsNullOrWhiteSpace(forced))
+                            Log.Info($"静音收句：{forced}（解码 {_decodeMs + Environment.TickCount64 - start}ms，结句标记排队 {start - enqueuedAt}ms）");
+                        _lastPartial = "";
+                        _decodeMs = 0;
+                        Publish(forced, true, _acceptedTiming);
+                        ClearDecodedSpan();
+                        continue;
+                    }
+                    if (Environment.TickCount64 - enqueuedAt > RecognitionPolicy.MaxQueuedAudioAgeMs)
+                    {
+                        Interlocked.Increment(ref _droppedChunks);
+                        continue;
+                    }
+                    if (_lastPacketOrder != 0 && order != _lastPacketOrder + 1)
+                    {
+                        // Do not splice incompatible PCM or carry a partial across an overflow gap.
+                        VoskNative.Reset(_recognizer);
+                        _partials.Clear();
+                        _lastPartial = "";
+                        ClearDecodedSpan();
+                        Interlocked.Exchange(ref _acceptedSinceFinal, 0);
+                    }
+                    _lastPacketOrder = order;
+                    DecodeFrame(data, timing, enqueuedAt);
                 }
-                _decodeMs += Environment.TickCount64 - started;
-
-                if (!isFinal)
-                {
-                    Interlocked.Add(ref _acceptedSinceFinal, data.Length);
-                    var partial = Extract(json, "partial");
-                    if (string.IsNullOrWhiteSpace(partial) || partial == _lastPartial) continue;
-                    _lastPartial = partial;
-                    _partials.Enqueue(partial);
-                    Interlocked.Increment(ref _partialSeq);
-                    continue;
-                }
-
-                Interlocked.Exchange(ref _acceptedSinceFinal, 0);
-                _lastPartial = "";
-                var text = Extract(json, "text");
-                if (!string.IsNullOrWhiteSpace(text))
-                {
-                    Log.Info($"识别耗时：{_decodeMs}ms（{text}）");
-                    _finals.Enqueue(text);
-                }
-                _decodeMs = 0;
             }
         }
         catch (Exception ex)
         {
+            _running = false;
+            Ready = false;
             Log.Error("识别线程异常：" + ex);
         }
+    }
+
+    private void DecodeFrame(byte[] data, Timing timing, long enqueuedAt)
+    {
+        string json;
+        bool isFinal;
+        var started = Environment.TickCount64;
+
+        isFinal = VoskNative.Accept(_recognizer, data, data.Length);
+        json = isFinal
+                ? VoskNative.Result(_recognizer)
+                : VoskNative.PartialResult(_recognizer);
+        _decodeMs += Environment.TickCount64 - started;
+
+        _metricSamples += data.Length / 2;
+        for (int i = 0; i + 1 < data.Length; i += 2)
+        {
+            var x = (short)(data[i] | data[i + 1] << 8) / 32768f;
+            _metricSquare += x * x;
+        }
+        _acceptedTiming = new Timing(_acceptedTiming.StartMs > 0 ? _acceptedTiming.StartMs : timing.StartMs,
+            timing.EndMs, Math.Max(timing.LoudMs, _acceptedTiming.LoudMs),
+            MathF.Max(timing.Peak, _acceptedTiming.Peak), (float)Math.Sqrt(_metricSquare / _metricSamples),
+            _metricSamples / (double)SampleRate);
+        if (!isFinal)
+        {
+            Interlocked.Add(ref _acceptedSinceFinal, data.Length);
+            var partial = Extract(json, "partial");
+            if (string.IsNullOrWhiteSpace(partial) || partial == _lastPartial) return;
+            _lastPartial = partial;
+            Publish(partial, false, _acceptedTiming);
+            Interlocked.Increment(ref _partialSeq);
+            return;
+        }
+
+        Interlocked.Exchange(ref _acceptedSinceFinal, 0);
+        _lastPartial = "";
+        var text = Extract(json, "text");
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            Log.Info($"识别耗时：{_decodeMs}ms（{text}；最后一包排队 {started - enqueuedAt}ms）");
+        }
+        Publish(text, true, _acceptedTiming);
+        ClearDecodedSpan();
+    }
+
+    private void ClearDecodedSpan()
+    {
+        Interlocked.Increment(ref _spanSerial);
+        _acceptedTiming = default;
+        _decodeMs = 0;
+        _metricSamples = 0;
+        _metricSquare = 0;
+    }
+
+    private void Publish(string text, bool final, Timing timing)
+    {
+        var output = new Output(text, final, timing, Environment.TickCount64, ++_outputOrder);
+        (final ? _finals : _partials).Enqueue(output);
     }
 
     private static string Extract(string json, string key)
@@ -248,6 +348,70 @@ internal sealed class VoskAsr : IDisposable
         catch (JsonException)
         {
             return "";
+        }
+    }
+
+    /// <summary>
+    ///     一次性解码一段 16k PCM16：临时建一个识别器（同一份语法），把结果取完就释放。
+    ///     不动正在跑的识别线程与它的状态，所以可以在倍速搜索里连着跑五个候选。
+    ///     结果里带逐词 conf 时顺带算一个置信度均值给上层打分。
+    /// </summary>
+    public DecodeResult DecodeOnce(short[] pcm, int count)
+    {
+        if (_model == IntPtr.Zero || pcm == null || count <= 0) return DecodeResult.Empty;
+        if (count > pcm.Length) count = pcm.Length;
+
+        var bytes = new byte[count * 2];
+        Buffer.BlockCopy(pcm, 0, bytes, 0, bytes.Length);
+
+        IntPtr rec;
+        lock (_lock)
+        {
+            if (!_running || _model == IntPtr.Zero) return DecodeResult.Empty;
+            rec = VoskNative.NewRecognizer(_model, SampleRate, _grammar);
+        }
+        if (rec == IntPtr.Zero) return DecodeResult.Empty;
+        try
+        {
+            VoskNative.EnableWords(rec, true);
+            VoskNative.Accept(rec, bytes, bytes.Length);
+            return ParseDecoded(VoskNative.FinalResult(rec));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("临时解码失败：" + ex.Message);
+            return DecodeResult.Empty;
+        }
+        finally
+        {
+            VoskNative.FreeRecognizer(rec);
+        }
+    }
+
+    /// <summary>解析 <c>{"text":"…","result":[{"conf":0.9,"word":"…"},…]}</c>，置信度取逐词均值。</summary>
+    private static DecodeResult ParseDecoded(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var text = root.TryGetProperty("text", out var textEl) ? textEl.GetString() ?? "" : "";
+            var sum = 0.0;
+            var n = 0;
+            if (root.TryGetProperty("result", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (!item.TryGetProperty("conf", out var confEl)) continue;
+                    sum += confEl.GetDouble();
+                    n++;
+                }
+            }
+            return new DecodeResult(text, n > 0 ? sum / n : 0);
+        }
+        catch (JsonException)
+        {
+            return DecodeResult.Empty;
         }
     }
 

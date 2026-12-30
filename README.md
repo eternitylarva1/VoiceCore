@@ -34,10 +34,9 @@ mods\VoiceCore\
 
 - 运行时加载的程序集没有 `_Ready/_Process`：`VoiceService` 是手动挂节点 + `SceneTree.ProcessFrame` 驱动。
 - 识别走 `VoskNative`（P/Invoke libvosk，字符串按 UTF-8 传）；官方 Vosk.dll 的 ANSI 编组会把中文弄成 GBK。
-- 断句不靠 Vosk 的 endpoint（它要 1~2 秒）：自己盯静音 650ms + 单句最长 8 秒两道闸。
-- 语法模式比自由识别快一个数量级，所以词表必须由下游登记，别让它退化成 10 万词自由识别。
-- 每句成句后清管道、每 15 句重建识别器，避免「越玩越慢」。
-- 采集率实测校正：引擎报的率不一定等于实际出帧速度，偏了就把重采样比改过来，否则送进识别器的是变速音频。
-- **采集总线会先找现成的**：Godot 的麦克风输入是全局消费型的，两个 `AudioStreamMicrophone` 同时跑会互相抢帧
-  （后一个基本拿到静音）。所以默认先蹭 `VoiceWishCapture`（存在就挂一个自己的 `AudioEffectCapture`，绝不复用对方那个），
-  没有才自己开；`config.ini` 的 `captureBus` 可以强制 `own` 或指定别的总线。
+- 默认 WASAPI 共享模式采集系统默认录音设备；启动或运行中失败时回落到 Godot。已有配置中的 `captureBackend=godot` 仍然生效。
+- 两条采集路径都下混单声道，经抗混叠低通与线性重采样，向 Vosk 送 16 kHz PCM16。只有 Godot 路径做帧重复检测、采集率实测与倍速搜索。
+- 保留 Vosk 自带断句，并在其之前用静音（默认 650 ms）及最长单句（默认 8 秒）兜底。配置覆盖继续生效。
+- 语法由所有下游登记的词共用；无登记词时为自由识别。
+- 每次非空成句后清旧音频，每 15 句重建识别器；队列最多 256 块，排队超过 500 ms 的 PCM 跳过，遇到缺块重置解码状态。
+- **Godot 路径先找现成的采集总线**：两个 `AudioStreamMicrophone` 可能互相抢帧。发现 `VoiceWishCapture` 时挂自己的 `AudioEffectCapture`，不共读对方缓冲。`captureBus` 可指定总线或强制 `own`。

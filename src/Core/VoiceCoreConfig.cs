@@ -46,8 +46,8 @@ internal static class VoiceCoreConfig
     /// <summary>实测采集率自动校正（默认开；关掉=旧算法，直接照引擎混音率算）。</summary>
     public static bool MicRateAuto { get; set; } = true;
 
-    /// <summary>采集后端：godot（默认，AudioStreamMicrophone）或 wasapi（Windows 共享模式直接采设备）。</summary>
-    public static string CaptureBackend { get; set; } = "godot";
+    /// <summary>采集后端：godot（AudioStreamMicrophone）或 wasapi（默认，Windows 共享模式直接采设备）。</summary>
+    public static string CaptureBackend { get; set; } = "wasapi";
 
     /// <summary>指定输入设备名；空 = 跟随系统。</summary>
     public static string InputDevice { get; set; } = "";
@@ -95,8 +95,8 @@ internal static class VoiceCoreConfig
             ShowStatus = Bool("showStatus", false);
             MonitorMic = Bool("monitorMic", false);
             MicRateAuto = Bool("micRateAuto", true);
-            CaptureBackend = Text("captureBackend", "godot").Trim().ToLowerInvariant();
-            if (CaptureBackend != "wasapi" && CaptureBackend != "godot") CaptureBackend = "godot";
+            CaptureBackend = Text("captureBackend", "wasapi").Trim().ToLowerInvariant();
+            if (CaptureBackend != "wasapi" && CaptureBackend != "godot") CaptureBackend = "wasapi";
             InputDevice = Text("inputDevice", "");
             CaptureBus = Text("captureBus", "");
             ModelDir = Text("modelDir", "");
@@ -145,7 +145,7 @@ internal static class VoiceCoreConfig
         ShowStatus = false;
         MonitorMic = false;
         MicRateAuto = true;
-        CaptureBackend = "godot";
+        CaptureBackend = "wasapi";
         InputDevice = "";
         CaptureBus = "";
         ModelDir = "";

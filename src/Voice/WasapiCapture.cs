@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -122,6 +122,16 @@ public sealed class WasapiCapture : IDisposable
             _pending.CopyTo(0, dest, 0, n);
             _pending.RemoveRange(0, n);
             return n;
+        }
+    }
+
+    internal int TrimBacklog()
+    {
+        lock (_lock)
+        {
+            var drop = RecognitionPolicy.BacklogDrop(_pending.Count, _sampleRate);
+            if (drop > 0) _pending.RemoveRange(0, drop);
+            return drop;
         }
     }
 
